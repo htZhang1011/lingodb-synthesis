@@ -5,7 +5,6 @@ static mlir::LogicalResult lowerCSRJoin(relalg::InnerJoinOp op,mlir::Value left,
    auto external=scan.getState().getDefiningOp<subop::GetExternalOp>();if(!external) return failure();
    auto oldDescr=lingodb::utility::deserializeFromHexString<lingodb::runtime::ExternalDatasourceProperty>(external.getDescr().str());
    if(!oldDescr.filterDescriptions.empty()) return op.emitError("CSR scan restrictions must be represented in the predicate region");
-   auto& cm=ctx->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
    auto& mm=ctx->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
    auto rightKey=mlir::cast<tuples::ColumnRefAttr>(op->getAttrOfType<mlir::ArrayAttr>("rightHash")[0]);
    auto leftKey=mlir::cast<tuples::ColumnRefAttr>(op->getAttrOfType<mlir::ArrayAttr>("leftHash")[0]);

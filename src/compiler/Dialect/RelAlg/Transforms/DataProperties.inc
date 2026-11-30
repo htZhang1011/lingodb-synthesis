@@ -65,7 +65,7 @@ class LateDimensionPass : public mlir::PassWrapper<LateDimensionPass,mlir::Opera
    llvm::DenseMap<const tuples::Column*,mlir::DictionaryAttr> domains;
    f.walk([&](relalg::BaseTableOp base){if(auto attrs=base->getAttrOfType<mlir::DictionaryAttr>("verified_domains"))for(auto a:attrs)if(auto col=mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(a.getName())))domains[&col.getColumn()]=mlir::cast<mlir::DictionaryAttr>(a.getValue());});
    // Only identity and lossless integer widening preserve these exact bounds.
-   f.walk([&](relalg::MapOp map){auto ret=mlir::cast<tuples::ReturnOp>(map.getPredicate().front().getTerminator());for(auto [a,v]:llvm::zip(map.getComputedCols(),ret.getResults())){auto original=v;if(auto cast=v.getDefiningOp<db::CastOp>()){auto from=mlir::dyn_cast<mlir::IntegerType>(cast->getOperand(0).getType()),to=mlir::dyn_cast<mlir::IntegerType>(v.getType());if(!from||!to||from.getWidth()>to.getWidth())continue;v=cast->getOperand(0);}if(auto get=v.getDefiningOp<tuples::GetColumnOp>()){auto it=domains.find(&get.getAttr().getColumn());if(it!=domains.end())domains[&mlir::cast<tuples::ColumnDefAttr>(a).getColumn()]=it->second;}}});
+   f.walk([&](relalg::MapOp map){auto ret=mlir::cast<tuples::ReturnOp>(map.getPredicate().front().getTerminator());for(auto [a,v]:llvm::zip(map.getComputedCols(),ret.getResults())){if(auto cast=v.getDefiningOp<db::CastOp>()){auto from=mlir::dyn_cast<mlir::IntegerType>(cast->getOperand(0).getType()),to=mlir::dyn_cast<mlir::IntegerType>(v.getType());if(!from||!to||from.getWidth()>to.getWidth())continue;v=cast->getOperand(0);}if(auto get=v.getDefiningOp<tuples::GetColumnOp>()){auto it=domains.find(&get.getAttr().getColumn());if(it!=domains.end())domains[&mlir::cast<tuples::ColumnDefAttr>(a).getColumn()]=it->second;}}});
    llvm::SmallVector<relalg::AggregationOp> aggs;f.walk([&](relalg::AggregationOp a){aggs.push_back(a);});
    for(auto agg:aggs){
       auto join=agg.getRel().getDefiningOp<relalg::InnerJoinOp>();if(!join||!join->hasOneUse())continue;
@@ -77,6 +77,7 @@ class LateDimensionPass : public mlir::PassWrapper<LateDimensionPass,mlir::Opera
       auto bs=base->getAttrOfType<mlir::ArrayAttr>("verified_bijections");if(!bs)continue;
       relalg::AvailabilityCache cache;auto dimcols=mlir::cast<Operator>(base.getOperation()).getAvailableColumns(cache);
       bool unsafe=false;agg.walk([&](relalg::AggrFuncOp op){if(dimcols.contains(&op.getAttr().getColumn())||op.getRel()!=agg.getAggrFunc().getArgument(0))unsafe=true;});
+      agg.walk([&](relalg::CountRowsOp op){if(op.getRel()!=agg.getAggrFunc().getArgument(0))unsafe=true;});
       agg.walk([&](relalg::ProjectionOp){unsafe=true;});if(unsafe)continue;
       for(auto a:bs){auto pair=mlir::cast<mlir::ArrayAttr>(a);auto key=mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(mlir::cast<mlir::StringAttr>(pair[0]).getValue()));auto label=mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(mlir::cast<mlir::StringAttr>(pair[1]).getValue()));
          if(!key||!label||&key.getColumn()!=&mlir::cast<tuples::ColumnRefAttr>(dk[0]).getColumn())continue;

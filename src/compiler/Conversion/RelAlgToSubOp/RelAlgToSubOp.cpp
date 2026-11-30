@@ -2630,7 +2630,7 @@ class AggregationLowering : public OpConversionPattern<relalg::AggregationOp> {
             projectionAttrs.insert(projectionAttrs.end(), distinctAttrs.begin(), distinctAttrs.end());
             tree = rewriter.create<relalg::ProjectionOp>(loc, relalg::SetSemantic::distinct, tree, relalg::OrderedAttributes::fromVec(projectionAttrs).getArrayAttr(rewriter.getContext()));
          }
-         auto dense = distinctBy.getAttrs().empty() ? chooseDenseAggregation(aggregationOp,keyAttributes,x.second) : mlir::DenseI64ArrayAttr{};
+         auto dense = analyzedAggregation.distAggrFuncs.size()==1 && distinctBy.getAttrs().empty() ? chooseDenseAggregation(aggregationOp,keyAttributes,x.second) : mlir::DenseI64ArrayAttr{};
          auto partialResult = performAggregation(loc, rewriter, x.second, keyAttributes, tree, performAggrFuncReduce,dense);
          subResults.push_back(partialResult);
       }

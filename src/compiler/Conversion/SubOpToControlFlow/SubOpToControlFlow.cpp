@@ -15,6 +15,7 @@
 #include "lingodb/compiler/runtime/ArrowColumn.h"
 #include "lingodb/compiler/runtime/ArrowTable.h"
 #include "lingodb/compiler/runtime/Buffer.h"
+#include "lingodb/compiler/runtime/CSRIndex.h"
 #include "lingodb/compiler/runtime/DataSourceIteration.h"
 #include "lingodb/compiler/runtime/EntryLock.h"
 #include "lingodb/compiler/runtime/ExecutionContext.h"
@@ -4223,6 +4224,8 @@ class LockLowering : public SubOpTupleStreamConsumerConversionPattern<subop::Loc
 };
 }; // namespace
 namespace {
+#include "CSRLowering.inc"
+
 PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
    PatternList patterns;
    patterns.insertPattern<MapLowering>(typeConverter, ctxt);
@@ -4266,6 +4269,11 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    patterns.insertPattern<HashMultiMapRefGatherOpLowering>(typeConverter, ctxt);
    patterns.insertPattern<HashMultiMapScatterOp>(typeConverter, ctxt);
 
+   // Read-only CSR
+   patterns.insertPattern<GetExternalCSRLowering>(typeConverter, ctxt);
+   patterns.insertPattern<LookupCSRLowering>(typeConverter, ctxt);
+   patterns.insertPattern<ScanCSRLowering>(typeConverter, ctxt);
+   patterns.insertPattern<GatherCSRLowering>(typeConverter, ctxt);
    // ExternalHashIndex
    patterns.insertPattern<ScanExternalHashIndexListLowering>(typeConverter, ctxt);
    patterns.insertPattern<LookupExternalHashIndexLowering>(typeConverter, ctxt);
@@ -4367,6 +4375,7 @@ void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp ste
 
 void SubOpToControlFlowLoweringPass::runOnOperation() {
    auto module = getOperation();
+   if (mlir::failed(verifyCSRSubOps(module))) { signalPassFailure(); return; }
    getContext().getLoadedDialect<util::UtilDialect>()->getFunctionHelper().setParentModule(module);
    auto* ctxt = &getContext();
 
@@ -4430,7 +4439,14 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    typeConverter.addConversion([&](subop::ExternalHashIndexType t) -> Type {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
+   typeConverter.addConversion([&](subop::ExternalCSRIndexType t) -> Type {
+      return util::RefType::get(mlir::IntegerType::get(ctxt,8));
+   });
+   typeConverter.addConversion([&](subop::ExternalCSREntryRefType t) -> Type {
+      return mlir::TupleType::get(ctxt,{mlir::IndexType::get(ctxt),csrArraysType(t.getIndex())});
+   });
    typeConverter.addConversion([&](subop::ListType t) -> Type {
+      if (auto ref=mlir::dyn_cast<subop::ExternalCSREntryRefType>(t.getT())) return csrListType(ref.getIndex());
       if (auto lookupEntryRefType = mlir::dyn_cast_or_null<subop::LookupEntryRefType>(t.getT())) {
          if (mlir::isa<subop::HashMapType>(lookupEntryRefType.getState())) {
             return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));

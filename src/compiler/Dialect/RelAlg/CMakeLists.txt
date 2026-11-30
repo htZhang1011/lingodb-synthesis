@@ -11,6 +11,7 @@ add_mlir_dialect_library(MLIRRelAlg
         Transforms/DecomposeLambdas.cpp
         Transforms/CombinePredicates.cpp
         Transforms/OptimizeImplementations.cpp
+        Transforms/CSRGroupJoin.cpp
         Transforms/PropagateConstraints.cpp
         Transforms/IntroduceTmp.cpp
         Transforms/CommonSubtreeElimination.cpp
@@ -38,3 +39,6 @@ add_mlir_dialect_library(MLIRRelAlg
         MLIRIR
         MLIRCompilerHelper
 )
+
+# Convert JSON/catalog input failures to MLIR pass diagnostics locally.
+set_source_files_properties(Transforms/CSRGroupJoin.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")

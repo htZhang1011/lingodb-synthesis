@@ -35,6 +35,9 @@ std::unique_ptr<mlir::Pass> createDetachMetaDataPass();
 
 std::unique_ptr<mlir::Pass> createTrackTuplesPass();
 
+bool isCSRRequested();
+std::unique_ptr<mlir::Pass> createCSRPropertiesPass(catalog::Catalog* catalog);
+std::unique_ptr<mlir::Pass> createForceCSRGroupJoinPass();
 void registerQueryOptimizationPasses();
 void setStaticCatalog(std::shared_ptr<catalog::Catalog> catalog);
 void createQueryOptPipeline(mlir::OpPassManager& pm, catalog::Catalog* catalog);

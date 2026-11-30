@@ -15,6 +15,7 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         buf-rt-defs
         stv-rt-defs
         heap-rt-defs
+        csr-rt-defs
         idx-rt-defs
         tls-rt-defs
         st-rt-defs

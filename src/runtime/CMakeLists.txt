@@ -33,6 +33,7 @@ add_library(runtime OBJECT
         #ExternalArrowDatabase.cpp
         #MetaDataOnlyDatabase.cpp
         #ExternalHashIndex.cpp
+        CSRIndex.cpp
         LingoDBHashIndex.cpp
         Session.cpp
         storage/LingoDBTable.cpp

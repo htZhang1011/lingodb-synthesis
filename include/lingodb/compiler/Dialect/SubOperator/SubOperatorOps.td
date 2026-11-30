@@ -265,6 +265,24 @@ def ExternalHashIndex : SubOperator_Type<"ExternalHashIndex", "externalhashindex
        StateMembersAttr getMembers();
     }];
 }
+// Read-only external CSR state; payload columns are aligned with CSR slots.
+def ExternalCSRIndex : SubOperator_Type<"ExternalCSRIndex", "external_csr_index", [State,LookupAbleState]> {
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers);
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `>`";
+    let extraClassDeclaration = [{ StateMembersAttr getMembers(); }];
+}
+def ExternalCSREntryRef : SubOperator_Type<"ExternalCSREntryRef", "external_csr_entry_ref", [StateEntryReference]> {
+    let parameters = (ins "ExternalCSRIndexType":$index);
+    let assemblyFormat = "`<` $index `>`";
+    let extraClassDeclaration = [{
+        bool isReadable(){return true;}
+        bool isWriteable(){return false;}
+        bool isStable(){return true;}
+        bool canBeOffset(){return false;}
+        bool hasLock(){return false;}
+        StateMembersAttr getMembers(){return getIndex().getMembers();}
+    }];
+}
 def Buffer : SubOperator_Type<"Buffer", "buffer", [State]> {
     let summary = "growing buffer type";
     let parameters = (ins "StateMembersAttr":$members);

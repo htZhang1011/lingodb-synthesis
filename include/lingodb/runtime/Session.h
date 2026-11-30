@@ -5,16 +5,21 @@
 #include <memory>
 #include <mutex>
 #include <stack>
+#include <unordered_map>
 namespace lingodb::runtime {
 class ExecutionContext;
+class CSRIndex;
 class Session {
    std::shared_ptr<catalog::Catalog> catalog;
+   std::unordered_map<std::string, std::shared_ptr<CSRIndex>> csrIndices;
+   std::mutex csrMutex;
 
    public:
    Session(std::shared_ptr<catalog::Catalog> catalog) : catalog(catalog) {}
    static std::shared_ptr<Session> createSession();
    static std::shared_ptr<Session> createSession(std::string dbDir, bool eagerLoading = true);
    std::shared_ptr<catalog::Catalog> getCatalog();
+   std::shared_ptr<CSRIndex> getCSRIndex(const std::string& description);
    std::unique_ptr<ExecutionContext> createExecutionContext();
 };
 } //end namespace lingodb::runtime

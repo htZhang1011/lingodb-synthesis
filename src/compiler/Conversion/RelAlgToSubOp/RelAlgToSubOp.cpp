@@ -2678,6 +2678,8 @@ class AggregationLowering : public OpConversionPattern<relalg::AggregationOp> {
    }
 };
 
+#include "CSRGroupJoinLowering.inc"
+
 class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
    public:
    using OpConversionPattern<relalg::GroupJoinOp>::OpConversionPattern;
@@ -2732,6 +2734,7 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
       if (analyzedAggregation.distAggrFuncs.size() != 1) return failure();
       if (!analyzedAggregation.distAggrFuncs[0].first.getAttrs().empty()) return failure();
       std::vector<std::shared_ptr<DistAggrFunc>> distAggrFuncs = analyzedAggregation.distAggrFuncs[0].second;
+      if (groupJoinOp->hasAttr("csr_manifest")) return lowerCSRGroupJoin(groupJoinOp, adaptor.getLeft(), adaptor.getRight(), distAggrFuncs, rewriter);
 
       auto* context = rewriter.getContext();
       auto& colManager = context->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();

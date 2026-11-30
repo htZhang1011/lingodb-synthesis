@@ -15,3 +15,11 @@ std::shared_ptr<lingodb::runtime::Session> lingodb::runtime::Session::createSess
 std::shared_ptr<lingodb::runtime::Session> lingodb::runtime::Session::createSession(std::string dbDir, bool eagerLoading) {
    return std::make_shared<Session>(catalog::Catalog::create(dbDir, eagerLoading));
 }
+
+#include "lingodb/runtime/CSRIndex.h"
+std::shared_ptr<lingodb::runtime::CSRIndex> lingodb::runtime::Session::getCSRIndex(const std::string& description) {
+   std::lock_guard<std::mutex> guard(csrMutex);
+   auto& index=csrIndices[description];
+   if (!index) index=std::make_shared<CSRIndex>(description, *this);
+   return index;
+}

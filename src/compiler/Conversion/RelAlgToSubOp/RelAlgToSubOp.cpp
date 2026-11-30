@@ -2951,11 +2951,14 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
    }
 };
 
+#include "CSRPartialLowering.inc"
+
 class NestedLowering : public OpConversionPattern<relalg::NestedOp> {
    public:
    using OpConversionPattern<relalg::NestedOp>::OpConversionPattern;
 
    LogicalResult matchAndRewrite(relalg::NestedOp nestedOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
+      if(nestedOp->hasAttr("csr_partial")) return lowerCSRPartial(nestedOp,adaptor.getInputs()[0],adaptor.getInputs()[1],rewriter);
       auto* b = &nestedOp.getNestedFn().front();
       auto* terminator = b->getTerminator();
       auto returnOp = mlir::cast<tuples::ReturnOp>(terminator);

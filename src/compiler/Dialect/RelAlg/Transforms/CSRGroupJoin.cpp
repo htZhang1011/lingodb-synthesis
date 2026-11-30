@@ -37,6 +37,7 @@ class CSRProperties : public mlir::PassWrapper<CSRProperties,mlir::OperationPass
       if(csrManifest.getValue().empty()) return;
       try {
          auto spec=readSpec();
+         if(spec.value("strategy",std::string())=="partial") getOperation()->setAttr("csr_partial_request",mlir::UnitAttr::get(&getContext()));
          std::unordered_map<std::string,std::shared_ptr<KeyMetadata>> metadata;
          for(auto& decl:spec.value("unique_keys",nlohmann::json::array())) {
             const auto tableName=decl.at("table").get<std::string>(),column=decl.at("column").get<std::string>();
@@ -62,7 +63,8 @@ class CSRProperties : public mlir::PassWrapper<CSRProperties,mlir::OperationPass
    }
 };
 // Restore scan predicates into the fused region before replacing the scan.
-static void moveRestrictions(relalg::BaseTableOp base,relalg::GroupJoinOp group) {
+template<class PredicateOp>
+static void moveRestrictions(relalg::BaseTableOp base,PredicateOp group) {
    auto& block=group.getPredicate().front(); auto ret=mlir::cast<tuples::ReturnOp>(block.getTerminator()); mlir::OpBuilder b(ret);
    std::vector<mlir::Value> conditions(ret.getResults().begin(),ret.getResults().end());
    auto& cm=b.getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
@@ -94,6 +96,7 @@ static void moveRestrictions(relalg::BaseTableOp base,relalg::GroupJoinOp group)
    }
    base.getProperties<>().restriction.filterDescription.clear();
 }
+#include "CSRPartialAggregate.inc"
 class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::OperationPass<mlir::func::FuncOp>> {
  public:
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ForceCSRGroupJoin)
@@ -102,6 +105,7 @@ class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::Opera
       if(csrManifest.getValue().empty()) return;
       try {
          auto spec=readSpec(); auto table=spec.at("table").get<std::string>(); auto key=spec.at("key").get<std::string>();
+         if(spec.value("strategy",std::string())=="partial") { forceCSRPartial(getOperation(),spec,csrManifest.getValue()); return; }
          relalg::AvailabilityCache cache; unsigned applied=0;
          auto configure=[&](relalg::GroupJoinOp group, bool replacingJoin=false) {
             auto base=group.getRight().getDefiningOp<relalg::BaseTableOp>();

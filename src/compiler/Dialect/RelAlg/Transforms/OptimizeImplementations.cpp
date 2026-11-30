@@ -769,7 +769,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
          }
       });
       bool enableGroupJoins = true;
-      if (enableGroupJoins) {
+      if (enableGroupJoins && !getOperation()->hasAttr("csr_partial_request")) {
          getOperation().walk([&](relalg::AggregationOp op) {
             auto* potentialJoin = op.getRel().getDefiningOp();
             relalg::MapOp mapOp = mlir::dyn_cast_or_null<relalg::MapOp>(potentialJoin);

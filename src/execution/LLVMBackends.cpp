@@ -1,3 +1,7 @@
+#include "lingodb/runtime/ArrowTable.h"
+#include <arrow/table.h>
+#include <arrow/scalar.h>
+#include "lingodb/runtime/ScanAudit.h"
 #include "lingodb/execution/LLVMBackends.h"
 
 #include "lingodb/compiler/Conversion/UtilToLLVM/Passes.h"
@@ -853,12 +857,35 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
       totalJITTime -= translateToLLVMIRTime;
       totalJITTime -= llvmPassesTime;
 
+      // Optional read-only diagnostic: compile once, reset query-local state between calls.
+      if(const char* count=std::getenv("LINGODB_REPLAY_RUNS")) {
+         size_t repeats=std::stoul(count);
+         if(repeats>1000)throw std::runtime_error("replay limited to 1000 calls");
+         for(size_t i=0;i<repeats;++i) {
+            runtime::setCurrentExecutionContext(executionContext);
+            runtime::scan_audit::begin();
+            auto begin=std::chrono::steady_clock::now();
+            mainFunc();
+            auto end=std::chrono::steady_clock::now();
+            auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(end-begin).count();
+            auto result=executionContext->getResultOfType<runtime::ArrowTable>(0);
+            if(!result)throw std::runtime_error("replay requires a query result");
+            auto table=result.value()->get();
+            if(table->num_rows()!=1 || table->num_columns()!=1)throw std::runtime_error("replay prototype expects one scalar result");
+            auto scalar=table->column(0)->GetScalar(0).ValueOrDie();
+            std::cerr<<"REPLAY iteration="<<i<<" execution_ns="<<ns<<" result="<<scalar->ToString()<<'\n';
+            runtime::scan_audit::finish(ns);
+            executionContext->resetForReplay();
+         }
+      }
+      runtime::scan_audit::begin();
       auto executionStart = std::chrono::high_resolution_clock::now();
       utility::Tracer::Trace trace(execution);
       mainFunc();
       trace.stop();
       auto executionEnd = std::chrono::high_resolution_clock::now();
 
+      runtime::scan_audit::finish(std::chrono::duration_cast<std::chrono::nanoseconds>(executionEnd-executionStart).count());
       timing["toLLVMIR"] = translateToLLVMIRTime;
       timing["llvmOptimize"] = llvmPassesTime;
       timing["llvmCodeGen"] = totalJITTime;

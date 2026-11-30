@@ -16,20 +16,22 @@ void lingodb::runtime::ExecutionContext::setTupleCount(uint32_t id, int64_t tupl
    context->tupleCounts[id] = tupleCount;
 }
 
-lingodb::runtime::ExecutionContext::~ExecutionContext() {
-   for (auto threadLocal : perWorkerStates) {
-      for (auto s : threadLocal) {
-         s.freeFn(s.ptr);
-      }
+void lingodb::runtime::ExecutionContext::resetForReplay() {
+   results.clear();tupleCounts.clear();
+   for (auto& states : perWorkerStates) {
+      for(auto& s:states)s.freeFn(s.ptr);
+      states.clear();
    }
-   for (auto local : allocators) {
-      for (auto a : local) {
-         a.second.freeFn(a.second.ptr);
-      }
+   for(auto& local:allocators) {
+      for(auto& a:local)a.second.freeFn(a.second.ptr);
+      local.clear();
    }
-   allocators.clear();
-   perWorkerStates.clear();
+   for(auto& arena:stringArenas) {
+      for(auto* ptr:arena.allocations)free(ptr);
+      arena.allocations.clear();arena.remainingBytes=0;arena.currentChunkStart=nullptr;
+   }
 }
+lingodb::runtime::ExecutionContext::~ExecutionContext() { resetForReplay(); }
 
 uint8_t* lingodb::runtime::ExecutionContext::allocStateRaw(size_t size) {
    auto* context = getCurrentExecutionContext();

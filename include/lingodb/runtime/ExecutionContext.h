@@ -103,6 +103,7 @@ class ExecutionContext {
    State& getAllocator(size_t group) {
       return allocators[lingodb::scheduler::currentWorkerId()][group];
    }
+   void resetForReplay();
    ~ExecutionContext();
 };
 

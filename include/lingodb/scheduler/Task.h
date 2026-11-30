@@ -13,6 +13,7 @@ class Task {
       return !workExhausted.load();
    }
 
+   virtual bool canRunOn(size_t workerId) const { return true; }
    virtual bool allocateWork() = 0;
    virtual void performWork() = 0;
    //e.g., to prepare environment

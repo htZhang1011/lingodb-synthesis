@@ -438,6 +438,10 @@ class Scheduler {
             toCoolDown->coolingDown = true;
             continue;
          }
+         if (!potentialTask->task->canRunOn(currentWorkerId())) {
+            potentialTask = potentialTask->next;
+            continue;
+         }
          auto yieldedFibers = potentialTask->yieldedFibers.load();
          if (yieldedFibers == 0) {
             potentialTask->deployedOnWorkers++;
@@ -726,6 +730,19 @@ void stopCurrentScheduler() {
 #ifndef ASAN_ACTIVE
 void* Scheduler::workerEntry(void* raw) {
    std::unique_ptr<WorkerArg> arg(static_cast<WorkerArg*>(raw));
+#if defined(__linux__)
+   if (const char* pin=std::getenv("LINGODB_PIN_WORKERS"); pin && std::string_view(pin)=="1") {
+      cpu_set_t allowed,one;CPU_ZERO(&allowed);CPU_ZERO(&one);
+      if(sched_getaffinity(0,sizeof(allowed),&allowed))std::abort();
+      size_t ordinal=0;int cpu=-1;
+      for(int i=0;i<CPU_SETSIZE;++i)if(CPU_ISSET(i,&allowed)) {
+         if(ordinal++==arg->workerId){cpu=i;break;}
+      }
+      if(cpu<0)std::abort();CPU_SET(cpu,&one);
+      if(pthread_setaffinity_np(pthread_self(),sizeof(one),&one))std::abort();
+   }
+#endif
+
 #if defined(__APPLE__) && defined(__arm64__)
    // on apple silicon: signal os to prefer performance cores for scheduling this thread
    // https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/PrioritizeWorkAtTheTaskLevel.html
@@ -873,6 +890,13 @@ void Scheduler::putWorkerToSleep(Worker* worker) {
       return;
    }
    std::unique_lock<std::mutex> lock(taskQueueMutex);
+   // getTask() and parking are separate critical sections. A task can be
+   // enqueued between them, before this worker enters the idle list.
+   // Re-check under the same mutex used by enqueueTask(), or a required
+   // worker can miss its wakeup and sleep while its partition is pending.
+   for(auto queued=taskHead;queued;queued=queued->next) {
+      if(queued->task->hasWork() && queued->task->canRunOn(worker->workerId)) return;
+   }
    std::unique_lock<std::mutex> workerLock(worker->mutex);
    if (worker->allowedToSleep) {
       //assertRelease(!worker->isInIdleList, "Worker already in idle list");

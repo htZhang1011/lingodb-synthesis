@@ -1,3 +1,4 @@
+#include "lingodb/runtime/ScanAudit.h"
 #include "lingodb/runtime/DataSourceIteration.h"
 //TODO remove
 #include "../../include/lingodb/runtime/DatasourceRestrictionProperty.h"
@@ -30,8 +31,13 @@ class TableSource : public lingodb::runtime::DataSource {
       for (const auto& member : members) {
          columns.push_back(memberToColumn.at(member));
       }
+      auto record = lingodb::runtime::scan_audit::make(lingodb::scheduler::getNumWorkers());
+      lingodb::runtime::scan_audit::current=record;
       auto scanTask = tableStorage.createScanTask({parallel, columns, restrictions, cb});
+      lingodb::runtime::scan_audit::current.reset();
+      if(record)record->createEnd=lingodb::runtime::scan_audit::now();
       lingodb::scheduler::awaitChildTask(std::move(scanTask));
+      if(record)record->waitEnd=lingodb::runtime::scan_audit::now();
    }
 };
 } // end namespace

@@ -1,3 +1,4 @@
+#include "lingodb/runtime/ScanAudit.h"
 #include "lingodb/runtime/storage/LingoDBTable.h"
 #include "lingodb/catalog/Defs.h"
 #include "lingodb/runtime/ArrowView.h"
@@ -16,6 +17,11 @@
 #include <filesystem>
 #include <iostream>
 #include <random>
+#include <fstream>
+#include <chrono>
+#include <cstdlib>
+#include <arrow/array/array_primitive.h>
+#include <arrow/util/value_parsing.h>
 #include <ranges>
 #include <shared_mutex>
 namespace {
@@ -253,6 +259,7 @@ void LingoDBTable::append(const std::shared_ptr<arrow::Table>& table) {
 }
 void LingoDBTable::append(const std::vector<std::shared_ptr<arrow::RecordBatch>>& toAppend) {
    ensureLoaded();
+   sortedChecked = false;
    for (auto& batch : toAppend) {
       if (batch->schema()->Equals(*schema)) {
          tableData.push_back(TableChunk{batch, numRows});
@@ -302,7 +309,46 @@ void LingoDBTable::ensureLoaded() {
       }
       tableData = loadTable(dbDir + "/" + fileName);
    }
+   ensureSortedProperty();
 }
+// Experimental sorted DATE32 access, enabled by an explicit sidecar declaration.
+void LingoDBTable::ensureSortedProperty() {
+   if (sortedChecked) return;
+   sortedColumn.reset(); sortedChunks.clear(); sortedChunkMax.clear();
+   std::ifstream declaration(dbDir + "/" + fileName + ".sorted");
+   std::string column;
+   if (!declaration || !std::getline(declaration, column)) { sortedChecked = true; return; }
+   auto started = std::chrono::steady_clock::now();
+   int col = schema->GetFieldIndex(column);
+   if (col < 0 || schema->field(col)->type()->id() != arrow::Type::DATE32)
+      throw std::runtime_error("sorted declaration requires a DATE32 column: " + column);
+   std::optional<int32_t> previous;
+   for (size_t i = 0; i < tableData.size(); ++i) {
+      const auto& a = static_cast<const arrow::Date32Array&>(*tableData[i].data()->column(col));
+      if (a.null_count()) throw std::runtime_error("sorted DATE32 prototype rejects NULLs");
+      for (int64_t j = 0; j < a.length(); ++j) {
+         int32_t v = a.Value(j);
+         if (previous && v < *previous) throw std::runtime_error("sorted declaration violated: " + fileName);
+         previous = v;
+      }
+      if (a.length()) { sortedChunks.push_back(i); sortedChunkMax.push_back(a.Value(a.length()-1)); }
+   }
+   sortedColumn = static_cast<size_t>(col); sortedChecked = true;
+   double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+   std::cerr << "SORTED_VALIDATE table=" << fileName << " rows=" << numRows << " chunks=" << sortedChunks.size() << " ms=" << ms << '\n';
+}
+
+size_t LingoDBTable::sortedBound(int32_t value, bool upper) const {
+   auto it = upper ? std::upper_bound(sortedChunkMax.begin(), sortedChunkMax.end(), value)
+                   : std::lower_bound(sortedChunkMax.begin(), sortedChunkMax.end(), value);
+   if (it == sortedChunkMax.end()) return numRows;
+   const auto& chunk = tableData[sortedChunks[it-sortedChunkMax.begin()]];
+   const auto& a = static_cast<const arrow::Date32Array&>(*chunk.data()->column(*sortedColumn));
+   const int32_t* p = a.raw_values();
+   const int32_t* found = upper ? std::upper_bound(p, p+a.length(), value) : std::lower_bound(p, p+a.length(), value);
+   return chunk.startRowId + (found-p);
+}
+
 void LingoDBTable::serialize(lingodb::utility::Serializer& serializer) const {
    serializer.writeProperty(1, fileName);
    serializer.writeProperty(2, sample);
@@ -354,6 +400,8 @@ class BatchesWorkerResvState {
 };
 
 class ScanBatchesTask : public lingodb::scheduler::TaskWithImplicitContext {
+   std::shared_ptr<scan_audit::Scan> audit = scan_audit::current;
+   std::shared_ptr<std::vector<LingoDBTable::TableChunk>> ownedBatches;
    std::vector<lingodb::runtime::LingoDBTable::TableChunk>& batches;
    std::vector<size_t> colIds;
    std::unique_ptr<Restrictions> restrictions;
@@ -366,8 +414,8 @@ class ScanBatchesTask : public lingodb::scheduler::TaskWithImplicitContext {
    std::vector<std::pair<uint16_t*, uint16_t*>> selVecs;
 
    public:
-   ScanBatchesTask(LingoDBTable& table, std::vector<lingodb::runtime::LingoDBTable::TableChunk>& batches, std::vector<size_t> colIds, std::unique_ptr<Restrictions> restrictions, const std::function<void(lingodb::runtime::BatchView*)>& cb) : batches(batches), colIds(colIds), restrictions(std::move(restrictions)), cb(cb) {
-      size_t smallerSplitSize = std::max(1000ul, table.getNumRows() / (lingodb::scheduler::getNumWorkers() * 2));
+   ScanBatchesTask(LingoDBTable& table, std::vector<lingodb::runtime::LingoDBTable::TableChunk>& batches, std::vector<size_t> colIds, std::unique_ptr<Restrictions> restrictions, const std::function<void(lingodb::runtime::BatchView*)>& cb, std::shared_ptr<std::vector<LingoDBTable::TableChunk>> owned = nullptr, size_t scanRows = 0) : ownedBatches(std::move(owned)), batches(ownedBatches ? *ownedBatches : batches), colIds(colIds), restrictions(std::move(restrictions)), cb(cb) {
+      size_t smallerSplitSize = std::max(1000ul, (ownedBatches ? scanRows : table.getNumRows()) / (lingodb::scheduler::getNumWorkers() * 2));
       if (smallerSplitSize < splitSize) {
          splitSize = smallerSplitSize;
       }
@@ -380,6 +428,8 @@ class ScanBatchesTask : public lingodb::scheduler::TaskWithImplicitContext {
       }
    }
    void unitRun(size_t batchId, int unitId) {
+      auto* stats = audit ? &audit->perWorker[lingodb::scheduler::currentWorkerId()] : nullptr;
+      if(stats) stats->start(scan_audit::now());
       auto& chunk = batches[batchId];
       if (unitId < 0) {
          return;
@@ -395,15 +445,18 @@ class ScanBatchesTask : public lingodb::scheduler::TaskWithImplicitContext {
       for (size_t i = 0; i < colIds.size(); i++) {
          batchView.arrays[i] = chunk.getArrayView(colIds[i]);
       }
+      uint64_t filterBegin = stats ? scan_audit::now() : 0;
       auto [newLen, selVec] = restrictions->applyFilters(begin, batchView.length, selVec1, selVec2, [&](size_t colId) {
          return chunk.getArrayView(colId);
       });
+      uint64_t callbackBegin = stats ? scan_audit::now() : 0;
       batchView.length = newLen;
       batchView.selectionVector = selVec;
       if (batchView.length > 0) {
          utility::Tracer::Trace trace(processMorsel);
          cb(&batchView);
       }
+      if(stats) { stats->input+=len;stats->output+=newLen;stats->filter+=callbackBegin-filterBegin;stats->callback+=scan_audit::now()-callbackBegin;++stats->calls;stats->last=scan_audit::now(); }
    }
 
    bool allocateWork() override {
@@ -481,13 +534,14 @@ std::unique_ptr<LingoDBTable> LingoDBTable::deserialize(lingodb::utility::Deseri
 }
 
 class ScanBatchesSingleThreadedTask : public lingodb::scheduler::TaskWithImplicitContext {
+   std::shared_ptr<std::vector<LingoDBTable::TableChunk>> ownedBatches;
    std::vector<lingodb::runtime::LingoDBTable::TableChunk>& batches;
    std::vector<size_t> colIds;
    std::unique_ptr<Restrictions> restrictions;
    std::function<void(lingodb::runtime::BatchView*)> cb;
 
    public:
-   ScanBatchesSingleThreadedTask(std::vector<lingodb::runtime::LingoDBTable::TableChunk>& batches, std::vector<size_t> colIds, std::unique_ptr<Restrictions> restrictions, const std::function<void(lingodb::runtime::BatchView*)>& cb) : batches(batches), colIds(colIds), restrictions(std::move(restrictions)), cb(cb) {
+   ScanBatchesSingleThreadedTask(std::vector<lingodb::runtime::LingoDBTable::TableChunk>& batches, std::vector<size_t> colIds, std::unique_ptr<Restrictions> restrictions, const std::function<void(lingodb::runtime::BatchView*)>& cb, std::shared_ptr<std::vector<LingoDBTable::TableChunk>> owned = nullptr) : ownedBatches(std::move(owned)), batches(ownedBatches ? *ownedBatches : batches), colIds(colIds), restrictions(std::move(restrictions)), cb(cb) {
    }
 
    bool allocateWork() override {
@@ -508,7 +562,7 @@ class ScanBatchesSingleThreadedTask : public lingodb::scheduler::TaskWithImplici
       for (auto& batch : batches) {
          utility::Tracer::Trace trace(processMorselSingle);
          for (size_t start = 0; start < batch.getNumRows(); start += BatchView::maxBatchSize) {
-            size_t len = batch.getNumRows() - start;
+            size_t len = std::min(batch.getNumRows() - start, static_cast<size_t>(BatchView::maxBatchSize));
             batchView.offset = start;
             batchView.length = len;
             for (size_t i = 0; i < colIds.size(); i++) {
@@ -531,19 +585,147 @@ class ScanBatchesSingleThreadedTask : public lingodb::scheduler::TaskWithImplici
    }
 };
 
+// Exactly one balanced, nonempty range per participating scheduler worker.
+class StaticScanTask : public lingodb::scheduler::TaskWithImplicitContext {
+   std::shared_ptr<std::vector<LingoDBTable::TableChunk>> owned;
+   std::vector<LingoDBTable::TableChunk>& batches;
+   std::vector<size_t> columns, offsets;
+   std::unique_ptr<Restrictions> restrictions;
+   std::function<void(BatchView*)> callback;
+   std::shared_ptr<scan_audit::Scan> audit;
+   std::shared_ptr<scan_audit::Verify> verification;
+   size_t rows=0, participants=0;
+   std::atomic<uint64_t> claimed{0};
+   uint64_t expected=0;
+ public:
+   StaticScanTask(std::vector<LingoDBTable::TableChunk>& batches, std::vector<size_t> cols,
+       std::unique_ptr<Restrictions> filters, std::function<void(BatchView*)> cb,
+       std::shared_ptr<std::vector<LingoDBTable::TableChunk>> slices)
+       : owned(std::move(slices)),batches(owned?*owned:batches),columns(std::move(cols)),restrictions(std::move(filters)),callback(std::move(cb)),audit(scan_audit::current) {
+      for(auto& c:this->batches){offsets.push_back(rows);rows+=c.getNumRows();}
+      participants=std::min(rows,scheduler::getNumWorkers());
+      if(participants>64)throw std::runtime_error("static scan prototype supports at most 64 workers");
+      verification=scan_audit::newVerify(participants,rows);
+      expected=participants==64?~uint64_t(0):((uint64_t(1)<<participants)-1);
+
+   }
+   bool canRunOn(size_t worker) const override {
+      return !participants || (worker<participants && !(claimed.load(std::memory_order_acquire)&(uint64_t(1)<<worker)));
+   }
+   bool allocateWork() override {
+      if(!participants){workExhausted.store(true);return false;}
+      size_t w=scheduler::currentWorkerId();if(w>=participants)return false;
+      uint64_t bit=uint64_t(1)<<w;uint64_t prev=claimed.fetch_or(bit);
+      if(prev&bit)return false;
+      if((prev|bit)==expected)workExhausted.store(true);
+      return true;
+   }
+   void performWork() override {
+      size_t w=scheduler::currentWorkerId();
+      size_t lo=rows*w/participants,hi=rows*(w+1)/participants;
+      static thread_local long tid=syscall(SYS_gettid);
+      verification->tid[w]=tid;verification->cpu[w]=sched_getcpu();
+      scan_audit::Worker* stats=audit?&audit->perWorker[w]:nullptr;
+      if(stats)stats->start(scan_audit::now());
+      size_t cap=std::min(static_cast<size_t>(BatchView::maxBatchSize),(rows+participants-1)/participants);
+      std::unique_ptr<uint16_t[]> sel1(new uint16_t[cap]),sel2(new uint16_t[cap]);
+      std::vector<const ArrayView*> arrays(columns.size());
+      auto it=std::upper_bound(offsets.begin(),offsets.end(),lo);
+      size_t idx=it==offsets.begin()?0:(it-offsets.begin()-1);
+      for(;idx<batches.size() && offsets[idx]<hi;++idx) {
+         auto& c=batches[idx];size_t begin=std::max(lo,offsets[idx])-offsets[idx];
+         size_t end=std::min(hi,offsets[idx]+c.getNumRows())-offsets[idx];
+         for(size_t pos=begin;pos<end;pos+=BatchView::maxBatchSize) {
+            size_t n=std::min(end-pos,static_cast<size_t>(BatchView::maxBatchSize));
+            for(size_t j=0;j<columns.size();++j)arrays[j]=c.getArrayView(columns[j]);
+            uint64_t a=stats?scan_audit::now():0;
+            auto [count,sel]=restrictions->applyFilters(pos,n,sel1.get(),sel2.get(),[&](size_t id){return c.getArrayView(id);});
+            uint64_t b=stats?scan_audit::now():0;
+            BatchView view;view.arrays=arrays.data();view.offset=pos;view.length=count;view.selectionVector=sel;
+            if(count)callback(&view);
+            verification->input[w]+=n;verification->output[w]+=count;
+            if(stats){stats->input+=n;stats->output+=count;stats->filter+=b-a;stats->callback+=scan_audit::now()-b;++stats->calls;}
+         }
+      }
+      if(stats)stats->last=scan_audit::now();
+      verification->completed.fetch_or(uint64_t(1)<<w,std::memory_order_acq_rel);
+   }
+};
+
 std::unique_ptr<scheduler::Task> LingoDBTable::createScanTask(const ScanConfig& scanConfig) {
    ensureLoaded();
    std::vector<size_t> colIds;
    for (const auto& c : scanConfig.columns) {
       auto colId = schema->GetFieldIndex(c);
-      assert(colId >= 0);
+      if (colId < 0) throw std::runtime_error("unknown scan column");
       colIds.push_back(colId);
    }
-   auto restrictions = lingodb::runtime::Restrictions::create(scanConfig.filters, *schema);
+   size_t begin = 0, end = numRows, consumed = 0;
+   auto filters = scanConfig.filters;
+   const char* enabled = std::getenv("LINGODB_SORTED_RANGE");
+   if (enabled && std::string_view(enabled) == "1" && sortedColumn) {
+      std::vector<FilterDescription> residual;
+      for (const auto& f : filters) {
+         bool usable = f.columnName == schema->field(*sortedColumn)->name() &&
+                       std::holds_alternative<std::string>(f.value) &&
+                       (f.op == FilterOp::EQ || f.op == FilterOp::LT || f.op == FilterOp::LTE || f.op == FilterOp::GT || f.op == FilterOp::GTE);
+         int32_t value;
+         if (usable) {
+            const auto& s = std::get<std::string>(f.value);
+            usable = arrow::internal::ParseValue<arrow::Date32Type>(s.data(), s.size(), &value);
+         }
+         if (!usable) { residual.push_back(f); continue; }
+         switch (f.op) {
+            case FilterOp::EQ: begin = std::max(begin, sortedBound(value, false)); end = std::min(end, sortedBound(value, true)); break;
+            case FilterOp::LT: end = std::min(end, sortedBound(value, false)); break;
+            case FilterOp::LTE: end = std::min(end, sortedBound(value, true)); break;
+            case FilterOp::GT: begin = std::max(begin, sortedBound(value, true)); break;
+            case FilterOp::GTE: begin = std::max(begin, sortedBound(value, false)); break;
+            default: break;
+         }
+         ++consumed;
+      }
+      filters = std::move(residual);
+   }
+   if (end < begin) end = begin;
+   std::shared_ptr<std::vector<TableChunk>> slices;
+   if (consumed) {
+      slices = std::make_shared<std::vector<TableChunk>>();
+      // Arrow Slice shares payload buffers; no per-query data copy or sorting.
+      auto it = std::upper_bound(tableData.begin(), tableData.end(), begin,
+         [](size_t row, const TableChunk& c) { return row < c.startRowId + c.numRows; });
+      for (; it != tableData.end() && it->startRowId < end; ++it) {
+         size_t lo = std::max(begin, it->startRowId);
+         size_t hi = std::min(end, it->startRowId + it->numRows);
+         if (hi > lo) slices->emplace_back(it->data()->Slice(lo-it->startRowId, hi-lo), lo);
+      }
+   }
+   auto cb = scanConfig.cb;
+   if (const char* trace = std::getenv("LINGODB_RANGE_TRACE"); trace && std::string_view(trace) == "1") {
+      struct Counts {
+         std::atomic<size_t> rows{0}; std::atomic<uint64_t> workers{0};
+         ~Counts() { std::cerr << "RANGE_EXEC rows=" << rows.load() << " worker_mask=" << workers.load() << '\n'; }
+      };
+      auto counts = std::make_shared<Counts>();
+      cb = [callback=scanConfig.cb, counts](BatchView* b) {
+         counts->rows.fetch_add(b->length, std::memory_order_relaxed);
+         auto worker = scheduler::currentWorkerId();
+         if (worker < 64) counts->workers.fetch_or(uint64_t(1)<<worker, std::memory_order_relaxed);
+         callback(b);
+      };
+      std::cerr << "RANGE_SCAN table=" << fileName << " enabled=" << (consumed>0)
+                << " total=" << numRows << " begin=" << begin << " end=" << end
+                << " candidates=" << (end-begin) << " consumed=" << consumed
+                << " residual=" << filters.size() << " parallel=" << scanConfig.parallel << '\n';
+   }
+   auto restrictions = Restrictions::create(filters, *schema);
    if (scanConfig.parallel) {
-      return std::make_unique<ScanBatchesTask>(*this, tableData, colIds, std::move(restrictions), scanConfig.cb);
+      const char* mode = std::getenv("LINGODB_STATIC_SCAN");
+      if(mode && std::string_view(mode)=="1")
+         return std::make_unique<StaticScanTask>(tableData,colIds,std::move(restrictions),cb,slices);
+      return std::make_unique<ScanBatchesTask>(*this, tableData, colIds, std::move(restrictions), cb, slices, end-begin);
    } else {
-      return std::make_unique<ScanBatchesSingleThreadedTask>(tableData, colIds, std::move(restrictions), scanConfig.cb);
+      return std::make_unique<ScanBatchesSingleThreadedTask>(tableData, colIds, std::move(restrictions), cb, slices);
    }
 }
 

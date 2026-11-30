@@ -67,6 +67,9 @@ llvm::SmallVector<subop::Member> combineMembers(
    return combined;
 }
 } // namespace
+subop::StateMembersAttr subop::DenseMapType::getMembers() {
+   return subop::StateMembersAttr::get(getContext(), combineMembers(getKeyMembers(),getValueMembers()));
+}
 subop::StateMembersAttr subop::HashMapType::getMembers() {
    return subop::StateMembersAttr::get(this->getContext(), combineMembers(getKeyMembers(), getValueMembers()));
 }

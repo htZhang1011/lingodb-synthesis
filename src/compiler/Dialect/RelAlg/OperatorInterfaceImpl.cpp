@@ -505,6 +505,13 @@ ColumnSet BaseTableOp::getCreatedColumns() {
 }
 relalg::FunctionalDependencies BaseTableOp::getFDs() {
    FunctionalDependencies dependencies;
+   if(auto pairs=(*this)->getAttrOfType<mlir::ArrayAttr>("verified_bijections")) for(auto attr:pairs) {
+      auto pair=mlir::cast<mlir::ArrayAttr>(attr);
+      auto k=mlir::dyn_cast_or_null<ColumnDefAttr>(getColumns().get(mlir::cast<mlir::StringAttr>(pair[0]).getValue()));
+      auto v=mlir::dyn_cast_or_null<ColumnDefAttr>(getColumns().get(mlir::cast<mlir::StringAttr>(pair[1]).getValue()));
+      if(k && v) {auto keys=ColumnSet::from(&k.getColumn()),values=ColumnSet::from(&v.getColumn());dependencies.insert(keys,values);dependencies.insert(values,keys);dependencies.setKey(keys);}
+   }
+
    auto metaData = mlir::dyn_cast_or_null<relalg::TableMetaDataAttr>(getOperation()->getAttr("meta"));
    if (!metaData) return dependencies;
    if (metaData.getMeta()->getPrimaryKey().empty()) return dependencies;

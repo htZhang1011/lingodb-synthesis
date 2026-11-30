@@ -1,3 +1,4 @@
+#include "lingodb/scheduler/Scheduler.h"
 #include "lingodb/compiler/Conversion/RelAlgToSubOp/RelAlgToSubOpPass.h"
 
 #include "lingodb/compiler/Conversion/RelAlgToSubOp/OrderedAttributes.h"
@@ -1316,6 +1317,7 @@ class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> 
       return success();
    }
 };
+#include "CSRStreamLowering.inc"
 class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
    const RequiredColumnsMap& requiredColumns;
 
@@ -1324,6 +1326,7 @@ class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
       : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns) {}
 
    LogicalResult matchAndRewrite(relalg::InnerJoinOp innerJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
+      if(innerJoinOp->hasAttr("csr_join")) return lowerCSRJoin(innerJoinOp,adaptor.getLeft(),adaptor.getRight(),rewriter);
       auto loc = innerJoinOp->getLoc();
       bool useHash = innerJoinOp->hasAttr("useHashJoin");
       bool useIndexNestedLoop = innerJoinOp->hasAttr("useIndexNestedLoop");
@@ -2124,7 +2127,8 @@ void performAggrFuncReduce(mlir::Location loc, mlir::OpBuilder& rewriter, std::v
    reduceOp.getRegion().push_back(reduceBlock);
    reduceOp.getCombine().push_back(combineBlock);
 }
-static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnDefMemberMappingAttr> performAggregation(mlir::Location loc, mlir::OpBuilder& rewriter, std::vector<std::shared_ptr<DistAggrFunc>> distAggrFuncs, relalg::OrderedAttributes keyAttributes, mlir::Value stream, std::function<void(mlir::Location, mlir::OpBuilder&, std::vector<std::shared_ptr<DistAggrFunc>>, tuples::ColumnRefAttr, mlir::Value, std::vector<mlir::Attribute>, DefMappingCollector)> createReduceFn) {
+#include "DenseSelection.inc"
+static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnDefMemberMappingAttr> performAggregation(mlir::Location loc, mlir::OpBuilder& rewriter, std::vector<std::shared_ptr<DistAggrFunc>> distAggrFuncs, relalg::OrderedAttributes keyAttributes, mlir::Value stream, std::function<void(mlir::Location, mlir::OpBuilder&, std::vector<std::shared_ptr<DistAggrFunc>>, tuples::ColumnRefAttr, mlir::Value, std::vector<mlir::Attribute>, DefMappingCollector)> createReduceFn, mlir::DenseI64ArrayAttr denseRadices = {}) {
    auto* context = rewriter.getContext();
    auto& colManager = context->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
    mlir::Value state;
@@ -2165,6 +2169,7 @@ static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnD
       }
       auto keyMembers = createStateMembersAttr(rewriter.getContext(), keyMembersList);
       stateType = subop::MapType::get(rewriter.getContext(), keyMembers, stateMembers, false);
+      if(denseRadices) stateType = subop::DenseMapType::get(rewriter.getContext(),keyMembers,stateMembers,denseRadices);
 
       auto createOp = rewriter.create<subop::GenericCreateOp>(loc, stateType);
       state = createOp.getRes();
@@ -2625,7 +2630,8 @@ class AggregationLowering : public OpConversionPattern<relalg::AggregationOp> {
             projectionAttrs.insert(projectionAttrs.end(), distinctAttrs.begin(), distinctAttrs.end());
             tree = rewriter.create<relalg::ProjectionOp>(loc, relalg::SetSemantic::distinct, tree, relalg::OrderedAttributes::fromVec(projectionAttrs).getArrayAttr(rewriter.getContext()));
          }
-         auto partialResult = performAggregation(loc, rewriter, x.second, keyAttributes, tree, performAggrFuncReduce);
+         auto dense = distinctBy.getAttrs().empty() ? chooseDenseAggregation(aggregationOp,keyAttributes,x.second) : mlir::DenseI64ArrayAttr{};
+         auto partialResult = performAggregation(loc, rewriter, x.second, keyAttributes, tree, performAggrFuncReduce,dense);
          subResults.push_back(partialResult);
       }
       if (subResults.empty()) {

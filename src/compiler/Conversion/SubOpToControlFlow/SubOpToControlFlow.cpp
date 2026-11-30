@@ -4226,6 +4226,7 @@ class LockLowering : public SubOpTupleStreamConsumerConversionPattern<subop::Loc
 namespace {
 #include "CSRLowering.inc"
 
+#include "DenseLowering.inc"
 PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
    PatternList patterns;
    patterns.insertPattern<MapLowering>(typeConverter, ctxt);
@@ -4312,6 +4313,11 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    patterns.insertPattern<MergeThreadLocalSimpleState>(typeConverter, ctxt);
    patterns.insertPattern<MergeThreadLocalHashMap>(typeConverter, ctxt);
    patterns.insertPattern<CreateOpenHtFragmentLowering>(typeConverter, ctxt);
+   patterns.insertPattern<CreateDenseMapLowering>(typeConverter, ctxt);
+   patterns.insertPattern<LookupDenseMapLowering>(typeConverter, ctxt);
+   patterns.insertPattern<ScanDenseMapLowering>(typeConverter, ctxt);
+   patterns.insertPattern<GatherDenseMapLowering>(typeConverter, ctxt);
+   patterns.insertPattern<MergeDenseMapLowering>(typeConverter, ctxt);
    patterns.insertPattern<LookupPreAggrHtFragment>(typeConverter, ctxt);
    patterns.insertPattern<MergePreAggrHashMap>(typeConverter, ctxt);
    patterns.insertPattern<ScanPreAggrHtLowering>(typeConverter, ctxt);
@@ -4375,6 +4381,7 @@ void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp ste
 
 void SubOpToControlFlowLoweringPass::runOnOperation() {
    auto module = getOperation();
+   if (mlir::failed(verifyDenseSubOps(module))) { signalPassFailure(); return; }
    if (mlir::failed(verifyCSRSubOps(module))) { signalPassFailure(); return; }
    getContext().getLoadedDialect<util::UtilDialect>()->getFunctionHelper().setParentModule(module);
    auto* ctxt = &getContext();
@@ -4412,6 +4419,8 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    typeConverter.addConversion([&](subop::SimpleStateType t) -> Type {
       return util::RefType::get(t.getContext(), EntryStorageHelper(nullptr, t.getMembers(), t.hasLock(), &typeConverter).getStorageType());
    });
+   typeConverter.addConversion([&](subop::DenseMapType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
+   typeConverter.addConversion([&](subop::DenseMapEntryRefType t) -> Type {return util::RefType::get(denseEntry(t.getState(),&typeConverter));});
    typeConverter.addConversion([&](subop::HashMapType t) -> Type {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
@@ -4482,7 +4491,7 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
       return util::RefType::get(t.getContext(), getHtKVType(hashMapType, typeConverter));
    });
    typeConverter.addConversion([&](subop::LookupEntryRefType t) -> Type {
-      if (mlir::isa<subop::HashMapType, subop::PreAggrHtFragmentType>(t.getState())) {
+      if (mlir::isa<subop::HashMapType, subop::PreAggrHtFragmentType, subop::DenseMapType>(t.getState())) {
          return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
       }
       if (auto hashMultiMapType = mlir::dyn_cast_or_null<subop::HashMultiMapType>(t.getState())) {

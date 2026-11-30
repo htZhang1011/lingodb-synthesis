@@ -225,6 +225,24 @@ def Hashmap : SubOperator_Type<"HashMap", "hashmap",[State,LookupAbleState]> {
         bool hasLock(){return getWithLock();}
     }];
 }
+// Bounded integer aggregation map. Holes are permitted; radices are max+1.
+def DenseMap : SubOperator_Type<"DenseMap", "dense_map",[State,LookupAbleState]> {
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers,"mlir::DenseI64ArrayAttr":$radices);
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `,` $radices `>`";
+    let extraClassDeclaration = [{ StateMembersAttr getMembers(); }];
+}
+def DenseMapEntryRef : SubOperator_Type<"DenseMapEntryRef", "dense_map_entry_ref",[StateEntryReference]> {
+    let parameters = (ins "DenseMapType":$state);
+    let assemblyFormat = "`<` $state `>`";
+    let extraClassDeclaration = [{
+        bool isReadable(){return true;}
+        bool isWriteable(){return false;}
+        bool isStable(){return true;}
+        bool canBeOffset(){return false;}
+        bool hasLock(){return false;}
+        StateMembersAttr getMembers(){return getState().getMembers();}
+    }];
+}
 def PreAggrHtFragment : SubOperator_Type<"PreAggrHtFragment", "optimistic_ht_fragment",[State,LookupAbleState]> {
     let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers, "bool": $withLock  );
     let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers)  custom<WithLock>($withLock)  `>`";

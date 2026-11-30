@@ -15,6 +15,7 @@ using namespace lingodb::compiler::dialect;
 using namespace lingodb;
 utility::GlobalSetting<std::string> csrManifest("system.csr.manifest", "");
 nlohmann::json readSpec() { std::ifstream f(csrManifest.getValue()); if(!f) throw std::runtime_error("CSR manifest cannot be opened"); nlohmann::json j; f>>j; return j; }
+#include "DataProperties.inc"
 class KeyMetadata final : public catalog::TableMetaDataProvider {
    std::shared_ptr<catalog::TableMetaDataProvider> base;
    std::vector<std::string> keys;
@@ -97,6 +98,7 @@ static void moveRestrictions(relalg::BaseTableOp base,PredicateOp group) {
    base.getProperties<>().restriction.filterDescription.clear();
 }
 #include "CSRPartialAggregate.inc"
+#include "CSRStream.inc"
 class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::OperationPass<mlir::func::FuncOp>> {
  public:
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ForceCSRGroupJoin)
@@ -106,6 +108,7 @@ class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::Opera
       try {
          auto spec=readSpec(); auto table=spec.at("table").get<std::string>(); auto key=spec.at("key").get<std::string>();
          if(spec.value("strategy",std::string())=="partial") { forceCSRPartial(getOperation(),spec,csrManifest.getValue()); return; }
+         if(spec.value("strategy",std::string())=="stream") { forceCSRStream(getOperation(),spec,csrManifest.getValue()); return; }
          relalg::AvailabilityCache cache; unsigned applied=0;
          auto configure=[&](relalg::GroupJoinOp group, bool replacingJoin=false) {
             auto base=group.getRight().getDefiningOp<relalg::BaseTableOp>();
@@ -202,3 +205,6 @@ class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::Opera
 bool lingodb::compiler::dialect::relalg::isCSRRequested(){return !csrManifest.getValue().empty();}
 std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createCSRPropertiesPass(catalog::Catalog* catalog){return std::make_unique<CSRProperties>(catalog);}
 std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createForceCSRGroupJoinPass(){return std::make_unique<ForceCSRGroupJoin>();}
+
+std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createDataPropertiesPass(catalog::Catalog* c){return std::make_unique<DataPropertiesPass>(c);}
+std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createLateDimensionPass(){return std::make_unique<LateDimensionPass>();}

@@ -871,9 +871,16 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
             auto result=executionContext->getResultOfType<runtime::ArrowTable>(0);
             if(!result)throw std::runtime_error("replay requires a query result");
             auto table=result.value()->get();
-            if(table->num_rows()!=1 || table->num_columns()!=1)throw std::runtime_error("replay prototype expects one scalar result");
-            auto scalar=table->column(0)->GetScalar(0).ValueOrDie();
-            std::cerr<<"REPLAY iteration="<<i<<" execution_ns="<<ns<<" result="<<scalar->ToString()<<'\n';
+            if(table->num_rows()==1 && table->num_columns()==1) {
+               auto scalar=table->column(0)->GetScalar(0).ValueOrDie();
+               std::cerr<<"REPLAY iteration="<<i<<" execution_ns="<<ns<<" result="<<scalar->ToString()<<'\n';
+            } else {
+               std::cerr<<"REPLAY_TABLE iteration="<<i<<" execution_ns="<<ns<<" rows="<<table->num_rows()<<" columns="<<table->num_columns()<<'\n';
+               // Serialize every cell outside the timer for independent result validation.
+               for(int64_t row=0;row<table->num_rows();++row)
+                  for(int col=0;col<table->num_columns();++col)
+                     std::cerr<<"REPLAY_CELL "<<i<<' '<<row<<' '<<col<<' '<<table->column(col)->GetScalar(row).ValueOrDie()->ToString()<<'\n';
+            }
             runtime::scan_audit::finish(ns);
             executionContext->resetForReplay();
          }

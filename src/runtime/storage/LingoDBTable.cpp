@@ -663,7 +663,7 @@ std::unique_ptr<scheduler::Task> LingoDBTable::createScanTask(const ScanConfig& 
    size_t begin = 0, end = numRows, consumed = 0;
    auto filters = scanConfig.filters;
    const char* enabled = std::getenv("LINGODB_SORTED_RANGE");
-   if (enabled && std::string_view(enabled) == "1" && sortedColumn) {
+   if ((!enabled || std::string_view(enabled) == "1") && sortedColumn) {
       std::vector<FilterDescription> residual;
       for (const auto& f : filters) {
          bool usable = f.columnName == schema->field(*sortedColumn)->name() &&

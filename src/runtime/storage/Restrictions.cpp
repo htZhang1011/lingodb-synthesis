@@ -419,6 +419,22 @@ std::unique_ptr<lingodb::runtime::Restrictions> lingodb::runtime::Restrictions::
             }
             break;
          }
+         case arrow::Type::DOUBLE: {
+            if (filterDesc.op == FilterOp::IN) {
+               restrictions->filters.push_back({createSimpleTypeFilter<double, double>(filterDesc.op, filterDesc), colId});
+            } else {
+               double value;
+               if (std::holds_alternative<double>(filterDesc.value)) value=std::get<double>(filterDesc.value);
+               else if (std::holds_alternative<int64_t>(filterDesc.value)) value=static_cast<double>(std::get<int64_t>(filterDesc.value));
+               else if (std::holds_alternative<std::string>(filterDesc.value)) {
+                  const auto& text=std::get<std::string>(filterDesc.value);size_t parsed=0;
+                  value=std::stod(text,&parsed);
+                  if(parsed!=text.size())throw std::runtime_error("invalid double filter constant");
+               } else throw std::runtime_error("unsupported double filter constant");
+               restrictions->filters.push_back({createSimpleTypeSimpleFilters<double>(filterDesc.op,value), colId});
+            }
+            break;
+         }
          case arrow::Type::INT8: {
             restrictions->filters.push_back({createSimpleTypeFilter<int8_t, int64_t>(filterDesc.op, filterDesc), colId});
             break;

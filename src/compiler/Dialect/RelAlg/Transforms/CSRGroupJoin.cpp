@@ -17,6 +17,7 @@ using namespace lingodb::compiler::dialect;
 using namespace lingodb;
 utility::GlobalSetting<std::string> csrManifest("system.csr.manifest", "");
 nlohmann::json readSpec() { std::ifstream f(csrManifest.getValue()); if(!f) throw std::runtime_error("CSR manifest cannot be opened"); nlohmann::json j; f>>j; return j; }
+#include "VectorPredicates.inc"
 #include "DataProperties.inc"
 class KeyMetadata final : public catalog::TableMetaDataProvider {
    std::shared_ptr<catalog::TableMetaDataProvider> base;

@@ -452,6 +452,7 @@ class ScanBatchesTask : public lingodb::scheduler::TaskWithImplicitContext {
       uint64_t callbackBegin = stats ? scan_audit::now() : 0;
       batchView.length = newLen;
       batchView.selectionVector = selVec;
+      batchView.contiguous = selVec == BatchView::defaultSelectionVector.data();
       if (batchView.length > 0) {
          utility::Tracer::Trace trace(processMorsel);
          cb(&batchView);
@@ -572,6 +573,7 @@ class ScanBatchesSingleThreadedTask : public lingodb::scheduler::TaskWithImplici
             auto [newLen, selVec] = restrictions->applyFilters(start, len, selVec1, selVec2, [&](size_t colId) { return batch.getArrayView(colId); });
             batchView.length = newLen;
             batchView.selectionVector = selVec;
+            batchView.contiguous = selVec == BatchView::defaultSelectionVector.data();
             if (batchView.length > 0) {
                cb(&batchView);
             }
@@ -641,7 +643,7 @@ class StaticScanTask : public lingodb::scheduler::TaskWithImplicitContext {
             uint64_t a=stats?scan_audit::now():0;
             auto [count,sel]=restrictions->applyFilters(pos,n,sel1.get(),sel2.get(),[&](size_t id){return c.getArrayView(id);});
             uint64_t b=stats?scan_audit::now():0;
-            BatchView view;view.arrays=arrays.data();view.offset=pos;view.length=count;view.selectionVector=sel;
+            BatchView view;view.arrays=arrays.data();view.offset=pos;view.length=count;view.selectionVector=sel;view.contiguous=sel==BatchView::defaultSelectionVector.data();
             if(count)callback(&view);
             verification->input[w]+=n;verification->output[w]+=count;
             if(stats){stats->input+=n;stats->output+=count;stats->filter+=b-a;stats->callback+=scan_audit::now()-b;++stats->calls;}

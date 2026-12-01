@@ -1,3 +1,4 @@
+#include "lingodb/compiler/Conversion/SubOpToControlFlow/ExplicitSIMD.h"
 #include "lingodb/execution/Execution.h"
 
 #include "lingodb/catalog/IndexCatalogEntry.h"
@@ -186,6 +187,7 @@ class DefaultImperativeLowering : public LoweringStep {
          lowerArrowPm.addPass(mlir::createLoopInvariantCodeMotionPass());
          lowerArrowPm.addPass(mlir::createCSEPass());
       }
+      lowerArrowPm.addPass(lingodb::compiler::createExplicitSIMDPass());
       if (mlir::failed(lowerArrowPm.run(moduleOp))) {
          error.emit() << "Lowering of arrow failed";
          return;

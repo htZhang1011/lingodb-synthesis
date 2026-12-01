@@ -26,6 +26,7 @@ struct BatchView {
    int64_t offset;
    uint16_t* selectionVector;
    const ArrayView** arrays;
+   bool contiguous = false; // selection is the identity [0, length)
 };
 } // namespace lingodb::runtime
 #endif //LINGODB_RUNTIME_ARROWVIEW_H

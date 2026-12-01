@@ -1150,7 +1150,7 @@ class ScanRefsTableLowering : public SubOpConversionPattern<subop::ScanRefsOp> {
 
       auto* ctxt = rewriter.getContext();
       auto i16T = mlir::IntegerType::get(rewriter.getContext(), 16);
-      auto recordBatchInfoRepr = mlir::TupleType::get(ctxt, {rewriter.getIndexType(), rewriter.getIndexType(), util::RefType::get(i16T), util::RefType::get(arrow::ArrayType::get(ctxt))});
+      auto recordBatchInfoRepr = mlir::TupleType::get(ctxt, {rewriter.getIndexType(), rewriter.getIndexType(), util::RefType::get(i16T), util::RefType::get(arrow::ArrayType::get(ctxt)), rewriter.getI1Type()});
       ModuleOp parentModule = scanOp->getParentOfType<ModuleOp>();
       mlir::func::FuncOp funcOp;
       static size_t funcIds;
@@ -1168,8 +1168,9 @@ class ScanRefsTableLowering : public SubOpConversionPattern<subop::ScanRefsOp> {
          recordBatchPointer = rewriter.create<util::GenericMemrefCastOp>(loc, util::RefType::get(getContext(), recordBatchInfoRepr), recordBatchPointer);
          mlir::Value end = rewriter.create<util::LoadElementOp>(loc, rewriter.getIndexType(), recordBatchPointer, 0);
          mlir::Value globalOffset = rewriter.create<util::LoadElementOp>(loc, rewriter.getIndexType(), recordBatchPointer, 1);
-         mlir::Value selVecPtr;
+         mlir::Value selVecPtr, contiguous;
          if (tableType.getFiltered()) {
+            contiguous = rewriter.create<util::LoadElementOp>(loc, rewriter.getI1Type(), recordBatchPointer, 4);
             selVecPtr = rewriter.create<util::LoadElementOp>(loc, util::RefType::get(i16T), recordBatchPointer, 2);
          }
          mlir::Value ptrToColumns = rewriter.create<util::LoadElementOp>(loc, util::RefType::get(arrow::ArrayType::get(ctxt)), recordBatchPointer, 3);
@@ -1183,11 +1184,15 @@ class ScanRefsTableLowering : public SubOpConversionPattern<subop::ScanRefsOp> {
          auto start = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 0);
          auto c1 = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 1);
          auto forOp2 = rewriter.create<mlir::scf::ForOp>(loc, start, end, c1, mlir::ValueRange{});
+         forOp2->setAttr("query.scan", mlir::UnitAttr::get(rewriter.getContext()));
          rewriter.atStartOf(forOp2.getBody(), [&](SubOpRewriter& rewriter) {
             mlir::Value index = forOp2.getInductionVar();
             if (tableType.getFiltered()) {
                auto idx = rewriter.create<util::LoadOp>(loc, selVecPtr, index);
-               index = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), idx);
+               auto indirect = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), idx);
+               auto selected = rewriter.create<mlir::arith::SelectOp>(loc, contiguous, index, indirect);
+               selected->setAttr("query.contiguous_selector", mlir::UnitAttr::get(rewriter.getContext()));
+               index = selected;
             }
             auto withOffset = rewriter.create<mlir::arith::AddIOp>(loc, index, globalOffset);
             auto currentRecord = rewriter.create<util::PackOp>(loc, mlir::ValueRange{withOffset, arraysVal});

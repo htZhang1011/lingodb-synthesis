@@ -119,6 +119,7 @@ class LateDimensionPass : public mlir::PassWrapper<LateDimensionPass, mlir::Oper
    llvm::StringRef getArgument() const override { return "relalg-group-key-properties"; }
    void runOnOperation() override {
       auto f = getOperation(); auto* ctx = &getContext(); mlir::OpBuilder b(ctx);
+      prepareVectorPredicates(f);
       if (!f->hasAttr("dense_budget_worker")) return;
       llvm::SmallVector<relalg::AggregationOp> aggs;
       f.walk([&](relalg::AggregationOp a) { aggs.push_back(a); });

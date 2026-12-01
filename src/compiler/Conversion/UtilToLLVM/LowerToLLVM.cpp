@@ -238,7 +238,9 @@ class LoadOpLowering : public OpConversionPattern<util::LoadOp> {
       if (adaptor.getIdx()) {
          elementPtr = rewriter.create<LLVM::GEPOp>(op->getLoc(), elementPtr.getType(), elemType, elementPtr, adaptor.getIdx());
       }
-      rewriter.replaceOpWithNewOp<LLVM::LoadOp>(op, elemType, elementPtr);
+      auto load = rewriter.replaceOpWithNewOp<LLVM::LoadOp>(op, elemType, elementPtr);
+      // Explicit scan vectors may start at any row, including Arrow slices.
+      if (mlir::isa<mlir::VectorType>(elemType)) load.setAlignment(1);
       return success();
    }
 };

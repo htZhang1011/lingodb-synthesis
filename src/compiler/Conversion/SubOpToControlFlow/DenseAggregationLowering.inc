@@ -97,7 +97,13 @@ class DenseAggregateScanLowering : public SubOpConversionPattern<subop::DenseAgg
       SmallVector<Value> running(loop.getRegionIterArgs());
       for(auto& v:values){SmallVector<Value> updated;
        for(int64_t g=0;g<groups;++g){auto equal=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,v[1],laneConstant(b,loc,v[1].getType(),g));auto mask=b.create<arith::AndIOp>(loc,v[0],equal);
-        for(unsigned j=0;j<types.size();++j){auto x=b.create<arith::SelectOp>(loc,mask,v[j+2],laneConstant(b,loc,v[j+2].getType(),0));updated.push_back(laneAdd(b,loc,running[g*stride+j],x));}updated.push_back(b.create<arith::OrIOp>(loc,running[g*stride+types.size()],mask));
+        auto accumulate=[&](){SmallVector<Value> out;for(unsigned j=0;j<types.size();++j){auto x=b.create<arith::SelectOp>(loc,mask,v[j+2],laneConstant(b,loc,v[j+2].getType(),0));out.push_back(laneAdd(b,loc,running[g*stride+j],x));}out.push_back(b.create<arith::OrIOp>(loc,running[g*stride+types.size()],mask));return out;};
+        if(op->hasAttr("skip_empty_groups")){
+         Value any=laneConstant(b,loc,b.getI1Type(),0);for(unsigned lane=0;lane<t.getWidth();++lane)any=b.create<arith::OrIOp>(loc,any,b.create<LLVM::ExtractElementOp>(loc,b.getI1Type(),mask,b.create<arith::ConstantIntOp>(loc,lane,32)));
+         SmallVector<Type> results;for(unsigned j=0;j<stride;++j)results.push_back(running[g*stride+j].getType());auto choose=b.create<scf::IfOp>(loc,results,any,true);
+         b.atStartOf(choose.thenBlock(),[&](SubOpRewriter& b){b.create<scf::YieldOp>(loc,accumulate());});b.atStartOf(choose.elseBlock(),[&](SubOpRewriter& b){b.create<scf::YieldOp>(loc,ValueRange(running).slice(g*stride,stride));});updated.append(choose.getResults().begin(),choose.getResults().end());
+        }else {auto out=accumulate();updated.append(out);}
+
        }running=std::move(updated);
       }b.create<scf::YieldOp>(loc,running);
      });return loop;

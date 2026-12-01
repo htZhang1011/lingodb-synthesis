@@ -136,7 +136,8 @@ static std::string specialize(subop::ExecutionStepOp step,bool force,bool fpAllo
  auto lane=subop::DenseAggregationStateType::get(step.getContext(),base,4,b.getDenseI64ArrayAttr(aliases));auto local=subop::ThreadLocalType::get(step.getContext(),lane);
  create.getRes().setType(lane);tls.getRes().setType(local);global.setType(local);arg.setType(lane);mergeArg.setType(local);
  b.setInsertionPoint(scan);auto specialized=b.create<subop::DenseAggregateScanOp>(loc,scan.getState(),arg,b.getArrayAttr(columnNames),b.getBoolAttr(scan->hasAttr("parallel")));
- specialized.getExpressions().push_back(region.release());specialized->setAttr("fp_reassociation",b.getBoolAttr(fp));
+ specialized.getExpressions().push_back(region.release());
+ if(const char* skip=std::getenv("LINGODB_DENSE_AGG_SKIP_EMPTY"))if(std::string_view(skip)=="1")specialized->setAttr("skip_empty_groups",b.getUnitAttr());specialized->setAttr("fp_reassociation",b.getBoolAttr(fp));
  for(auto it=body.rbegin();it!=body.rend();){auto* op=&*it++;if(op!=specialized.getOperation()&&!isa<subop::ExecutionStepReturnOp>(op))op->erase();}
  step->setAttr("dense_aggregation_specialized",b.getUnitAttr());
  llvm::errs()<<"DENSE_AGG_SELECTED groups="<<groups<<" width=4 states="<<n<<" unique_states="<<unique.size()<<"\n";return {};

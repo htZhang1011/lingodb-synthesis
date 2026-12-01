@@ -139,6 +139,7 @@ class SubOpLoweringStep : public LoweringStep {
       }
       optSubOpPm.addPass(subop::createPrepareLoweringPass());
       optSubOpPm.addPass(lingodb::compiler::createDenseAggregationSpecializationPass());
+      optSubOpPm.addPass(lingodb::compiler::createDenseAggregationSchedulePass());
       if (mlir::failed(optSubOpPm.run(moduleOp))) {
          error.emit() << "Lowering of Sub-Operators to imperative operations failed";
          return;

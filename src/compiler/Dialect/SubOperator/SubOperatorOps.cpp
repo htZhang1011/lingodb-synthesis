@@ -1604,7 +1604,7 @@ mlir::Operation* subop::GenerateOp::cloneSubOp(mlir::OpBuilder& builder, mlir::I
 mlir::LogicalResult subop::DenseAggregateScanOp::verify() {
  auto state=mlir::dyn_cast<DenseAggregationStateType>(getState().getType());
  if(!state||!mlir::isa<TableType>(getTable().getType()))return emitOpError("requires table and dense_aggregation_state");
- if(state.getWidth()!=4)return emitOpError("only width 4 is supported");
+ if(state.getWidth()!=4&&state.getWidth()!=8&&state.getWidth()!=16)return emitOpError("width must be 4, 8 or 16");
  auto aliases=state.getAliases().asArrayRef();auto members=state.getBase().getValueMembers().getMembers();
  if(aliases.size()!=members.size()||aliases.empty())return emitOpError("invalid state aliases");
  auto& block=getExpressions().front();
@@ -1622,7 +1622,7 @@ mlir::LogicalResult subop::DenseAggregateScanOp::verify() {
  }
 
  int64_t groups=1;for(auto r:state.getBase().getRadices().asArrayRef()){if(r<=0||groups>64/r)return emitOpError("invalid group domain");groups*=r;}
- if(groups*(ret.getNumOperands()-1)*32>65536)return emitOpError("state exceeds 64 KiB budget");
+ if(groups*(ret.getNumOperands()-1)*state.getWidth()*8>65536)return emitOpError("state exceeds 64 KiB budget");
  for(auto& op:block){if(&op==ret.getOperation())continue;if(op.getName().getDialectNamespace()!="arith"||op.getNumRegions()||op.getNumResults()!=1)return emitOpError("expressions must be scalar Arith");for(auto v:op.getOperands())if(v.getParentBlock()!=&block)return emitOpError("expression captures external value");}
  for(auto a:block.getArguments())if(!a.getType().isIntOrFloat()||a.getType().isInteger(1)||a.getType().getIntOrFloatBitWidth()>64)return emitOpError("unsupported input column type");
  return mlir::success();

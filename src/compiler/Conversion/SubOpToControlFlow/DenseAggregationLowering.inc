@@ -51,10 +51,10 @@ static Value finalizeDenseLanes(SubOpRewriter& b,Location loc,Operation* op,subo
  });return b.create<func::ConstantOp>(loc,fn.getFunctionType(),SymbolRefAttr::get(b.getStringAttr(fn.getSymName())));
 }
 static SmallVector<Value> laneExpressions(SubOpRewriter& b,subop::DenseAggregateScanOp op,ValueRange args,bool vectorized) {
- IRMapping map;auto loc=op.getLoc();auto& region=op.getExpressions().front();for(auto [a,v]:llvm::zip(region.getArguments(),args))map.map(a,v);
+ IRMapping map;auto loc=op.getLoc();auto& region=op.getExpressions().front();auto lanes=cast<subop::DenseAggregationStateType>(op.getState().getType()).getWidth();for(auto [a,v]:llvm::zip(region.getArguments(),args))map.map(a,v);
  for(auto& old:region.without_terminator()){
-  if(auto c=dyn_cast<arith::ConstantOp>(old)){auto t=c.getType();if(vectorized)t=VectorType::get({4},t);TypedAttr a=c.getValue();if(vectorized)a=DenseElementsAttr::get(cast<VectorType>(t),a);map.map(c.getResult(),b.create<arith::ConstantOp>(loc,t,a));}
-  else {OperationState s(loc,old.getName());for(auto v:old.getOperands())s.addOperands(map.lookup(v));Type t=old.getResult(0).getType();if(vectorized)t=VectorType::get({4},t);s.addTypes(t);s.addAttributes(old.getAttrs());map.map(old.getResult(0),b.operator mlir::OpBuilder&().create(s)->getResult(0));}
+  if(auto c=dyn_cast<arith::ConstantOp>(old)){auto t=c.getType();if(vectorized)t=VectorType::get({lanes},t);TypedAttr a=c.getValue();if(vectorized)a=DenseElementsAttr::get(cast<VectorType>(t),a);map.map(c.getResult(),b.create<arith::ConstantOp>(loc,t,a));}
+  else {OperationState s(loc,old.getName());for(auto v:old.getOperands())s.addOperands(map.lookup(v));Type t=old.getResult(0).getType();if(vectorized)t=VectorType::get({lanes},t);s.addTypes(t);s.addAttributes(old.getAttrs());map.map(old.getResult(0),b.operator mlir::OpBuilder&().create(s)->getResult(0));}
  }
  SmallVector<Value> result;for(auto v:region.getTerminator()->getOperands())result.push_back(map.lookup(v));return result;
 }
@@ -76,20 +76,35 @@ class DenseAggregateScanLowering : public SubOpConversionPattern<subop::DenseAgg
    for(auto [i,a]:llvm::enumerate(op.getExpressions().front().getArguments())){
     auto raw=b.create<util::LoadOp>(loc,arrays,b.create<arith::ConstantIndexOp>(loc,i));auto ap=b.create<util::GenericMemrefCastOp>(loc,util::RefType::get(av),raw);auto ao=b.create<util::LoadElementOp>(loc,b.getIndexType(),ap,2);auto bufs=b.create<util::LoadElementOp>(loc,ptrPtr,ap,5);auto rawData=b.create<util::LoadOp>(loc,bufs,b.create<arith::ConstantIndexOp>(loc,1));auto p=b.create<util::GenericMemrefCastOp>(loc,util::RefType::get(a.getType()),rawData);data.push_back(b.create<util::ArrayElementPtrOp>(loc,p.getType(),p,b.create<arith::AddIOp>(loc,ao,offset)));
    }
-   auto read=[&](Value index,bool vec){SmallVector<Value> args;for(auto [p,a]:llvm::zip(data,op.getExpressions().front().getArguments())){auto at=b.create<util::ArrayElementPtrOp>(loc,p.getType(),p,index);Value q=at;if(vec)q=b.create<util::GenericMemrefCastOp>(loc,util::RefType::get(VectorType::get({4},a.getType())),at);args.push_back(b.create<util::LoadOp>(loc,q));}return laneExpressions(b,op,args,vec);};
+   auto read=[&](Value index,bool vec){SmallVector<Value> args;for(auto [p,a]:llvm::zip(data,op.getExpressions().front().getArguments())){auto at=b.create<util::ArrayElementPtrOp>(loc,p.getType(),p,index);Value q=at;if(vec)q=b.create<util::GenericMemrefCastOp>(loc,util::RefType::get(VectorType::get({t.getWidth()},a.getType())),at);args.push_back(b.create<util::LoadOp>(loc,q));}return laneExpressions(b,op,args,vec);};
    auto scalar=[&](Value begin,bool indirect){auto loop=b.create<scf::ForOp>(loc,begin,end,b.create<arith::ConstantIndexOp>(loc,1));b.atStartOf(loop.getBody(),[&](SubOpRewriter& b){Value row=loop.getInductionVar();if(indirect)row=b.create<arith::IndexCastUIOp>(loc,b.getIndexType(),b.create<util::LoadOp>(loc,sel,row));auto v=read(row,false);auto valid=b.create<scf::IfOp>(loc,v[0],false);b.atStartOf(valid.thenBlock(),[&](SubOpRewriter& b){auto slot=denseSlot(b,loc,state,b.create<arith::IndexCastOp>(loc,b.getIndexType(),v[1]),entry);b.create<util::StoreOp>(loc,laneConstant(b,loc,b.getI8Type(),1),denseField(b,loc,slot,entry,0),Value());for(unsigned i=0;i<types.size();++i){auto p=b.create<util::GenericMemrefCastOp>(loc,util::RefType::get(types[i]),laneField(b,loc,slot,entry,i));b.create<util::StoreOp>(loc,laneAdd(b,loc,b.create<util::LoadOp>(loc,p),v[i+2]),p,Value());}});});};
    auto path=b.create<scf::IfOp>(loc,contiguous,table.getFiltered());b.atStartOf(path.thenBlock(),[&](SubOpRewriter& b){
-    auto zero=b.create<arith::ConstantIndexOp>(loc,0);auto four=b.create<arith::ConstantIndexOp>(loc,4);auto vectorEnd=b.create<arith::SubIOp>(loc,end,b.create<arith::RemUIOp>(loc,end,four));SmallVector<Value> initial,slots;
-    auto maskType=VectorType::get({4},b.getI1Type());unsigned stride=types.size()+1;
+    auto zero=b.create<arith::ConstantIndexOp>(loc,0);auto width=b.create<arith::ConstantIndexOp>(loc,t.getWidth());auto vectorEnd=b.create<arith::SubIOp>(loc,end,b.create<arith::RemUIOp>(loc,end,width));SmallVector<Value> initial,slots;
+    auto maskType=VectorType::get({t.getWidth()},b.getI1Type());unsigned stride=types.size()+1;
     for(int64_t g=0;g<groups;++g){auto slot=denseSlot(b,loc,state,b.create<arith::ConstantIndexOp>(loc,g),entry);slots.push_back(slot);for(unsigned j=0;j<types.size();++j)initial.push_back(b.create<util::LoadOp>(loc,laneField(b,loc,slot,entry,j)));initial.push_back(laneConstant(b,loc,maskType,0));}
-    auto loop=b.create<scf::ForOp>(loc,zero,vectorEnd,four,initial);loop->setAttr("query.dense_aggregation",UnitAttr::get(b.getContext()));
-    b.atStartOf(loop.getBody(),[&](SubOpRewriter& b){auto v=read(loop.getInductionVar(),true);SmallVector<Value> updated;auto args=loop.getRegionIterArgs();
-     for(int64_t g=0;g<groups;++g){auto equal=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,v[1],laneConstant(b,loc,v[1].getType(),g));auto mask=b.create<arith::AndIOp>(loc,v[0],equal);
-      for(unsigned j=0;j<types.size();++j){auto x=b.create<arith::SelectOp>(loc,mask,v[j+2],laneConstant(b,loc,v[j+2].getType(),0));updated.push_back(laneAdd(b,loc,args[g*stride+j],x));}updated.push_back(b.create<arith::OrIOp>(loc,args[g*stride+types.size()],mask));
-     }b.create<scf::YieldOp>(loc,updated);
-    });
+    unsigned unroll=1,prefetch=0;if(auto a=op->getAttrOfType<IntegerAttr>("simd_unroll"))unroll=a.getInt();if(auto a=op->getAttrOfType<IntegerAttr>("prefetch_rows"))prefetch=a.getInt();
+    auto tile=b.create<arith::ConstantIndexOp>(loc,t.getWidth()*unroll);auto tileEnd=b.create<arith::SubIOp>(loc,end,b.create<arith::RemUIOp>(loc,end,tile));
+    auto emitLoop=[&](Value begin,Value finish,unsigned count,ValueRange incoming,bool hints){
+     auto loop=b.create<scf::ForOp>(loc,begin,finish,b.create<arith::ConstantIndexOp>(loc,t.getWidth()*count),incoming);loop->setAttr("query.dense_aggregation",UnitAttr::get(b.getContext()));
+     b.atStartOf(loop.getBody(),[&](SubOpRewriter& b){
+      if(hints&&prefetch){auto wanted=b.create<arith::AddIOp>(loc,loop.getInductionVar(),b.create<arith::ConstantIndexOp>(loc,prefetch));auto last=b.create<arith::SubIOp>(loc,end,b.create<arith::ConstantIndexOp>(loc,1));auto at=b.create<arith::MinUIOp>(loc,wanted,last);
+       for(auto p:data){auto addr=b.create<util::ArrayElementPtrOp>(loc,p.getType(),p,at);auto raw=b.create<UnrealizedConversionCastOp>(loc,LLVM::LLVMPointerType::get(b.getContext()),ValueRange{Value(addr)}).getResult(0);b.create<LLVM::Prefetch>(loc,raw,0,0,1);}
+      }
+      // Issue independent input/conversion chains before updating the shared
+      // accumulators. Logical vectors wider than AVX2 are legalized by LLVM.
+      SmallVector<SmallVector<Value>> values;
+      for(unsigned u=0;u<count;++u){Value row=loop.getInductionVar();if(u)row=b.create<arith::AddIOp>(loc,row,b.create<arith::ConstantIndexOp>(loc,u*t.getWidth()));values.push_back(read(row,true));}
+      SmallVector<Value> running(loop.getRegionIterArgs());
+      for(auto& v:values){SmallVector<Value> updated;
+       for(int64_t g=0;g<groups;++g){auto equal=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,v[1],laneConstant(b,loc,v[1].getType(),g));auto mask=b.create<arith::AndIOp>(loc,v[0],equal);
+        for(unsigned j=0;j<types.size();++j){auto x=b.create<arith::SelectOp>(loc,mask,v[j+2],laneConstant(b,loc,v[j+2].getType(),0));updated.push_back(laneAdd(b,loc,running[g*stride+j],x));}updated.push_back(b.create<arith::OrIOp>(loc,running[g*stride+types.size()],mask));
+       }running=std::move(updated);
+      }b.create<scf::YieldOp>(loc,running);
+     });return loop;
+    };
+    auto loop=emitLoop(zero,tileEnd,unroll,initial,true);if(unroll>1)loop=emitLoop(tileEnd,vectorEnd,1,loop.getResults(),false);
     for(int64_t g=0;g<groups;++g){for(unsigned j=0;j<types.size();++j)b.create<util::StoreOp>(loc,loop.getResult(g*stride+j),laneField(b,loc,slots[g],entry,j),Value());
-     Value any=laneConstant(b,loc,b.getI1Type(),0);auto mask=loop.getResult(g*stride+types.size());for(unsigned j=0;j<4;++j)any=b.create<arith::OrIOp>(loc,any,b.create<LLVM::ExtractElementOp>(loc,b.getI1Type(),mask,b.create<arith::ConstantIntOp>(loc,j,32)));
+     Value any=laneConstant(b,loc,b.getI1Type(),0);auto mask=loop.getResult(g*stride+types.size());for(unsigned j=0;j<t.getWidth();++j)any=b.create<arith::OrIOp>(loc,any,b.create<LLVM::ExtractElementOp>(loc,b.getI1Type(),mask,b.create<arith::ConstantIntOp>(loc,j,32)));
      auto seen=denseField(b,loc,slots[g],entry,0);auto bit=b.create<arith::ExtUIOp>(loc,b.getI8Type(),any);b.create<util::StoreOp>(loc,b.create<arith::OrIOp>(loc,b.create<util::LoadOp>(loc,seen),bit),seen,Value());
     }scalar(vectorEnd,false);
    });if(table.getFiltered())b.atStartOf(path.elseBlock(),[&](SubOpRewriter& b){scalar(b.create<arith::ConstantIndexOp>(loc,0),true);});

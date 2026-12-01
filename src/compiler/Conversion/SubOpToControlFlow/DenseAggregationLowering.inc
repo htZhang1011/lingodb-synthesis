@@ -2,7 +2,7 @@
 // finalized to the existing scalar DenseMap only once, before worker merging.
 static SmallVector<Type> laneTypes(subop::DenseAggregationStateType t) {
  auto& mm=t.getContext()->getOrLoadDialect<subop::SubOperatorDialect>()->getMemberManager();SmallVector<Type> types;
- for(auto [m,a]:llvm::zip(t.getBase().getValueMembers().getMembers(),t.getAliases().asArrayRef())){if(size_t(a)>=types.size())types.resize(a+1);types[a]=mm.getType(m);}return types;
+ for(auto [m,a]:llvm::zip(t.getBase().getValueMembers().getMembers(),t.getAliases().asArrayRef())){if(size_t(a)>=types.size())types.resize(a+1);if(!types[a]||!types[a].isInteger(64))types[a]=mm.getType(m);}return types;
 }
 static TupleType laneEntry(subop::DenseAggregationStateType t) {
  SmallVector<Type> types;for(auto x:laneTypes(t))types.push_back(VectorType::get({t.getWidth()},x));
@@ -42,7 +42,7 @@ static Value finalizeDenseLanes(SubOpRewriter& b,Location loc,Operation* op,subo
    auto valid=b.create<scf::IfOp>(loc,b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::ne,seen,laneConstant(b,loc,b.getI8Type(),0)),false);
    b.atStartOf(valid.thenBlock(),[&](SubOpRewriter& b){
     SmallVector<Value> sums;for(unsigned i=0;i<types.size();++i){auto v=b.create<util::LoadOp>(loc,laneField(b,loc,src,entry,i));Value sum=b.create<LLVM::ExtractElementOp>(loc,types[i],v,b.create<arith::ConstantIntOp>(loc,0,32));for(unsigned j=1;j<t.getWidth();++j)sum=laneAdd(b,loc,sum,b.create<LLVM::ExtractElementOp>(loc,types[i],v,b.create<arith::ConstantIntOp>(loc,j,32)));sums.push_back(sum);}
-    SmallVector<Value> values;for(auto a:t.getAliases().asArrayRef())values.push_back(sums[a]);EntryStorageHelper vh(op,base.getValueMembers(),false,converter);vh.storeOrderedValues(denseField(b,loc,dst,scalarEntry,2),values,b,loc);
+    SmallVector<Value> values;auto& valueMembers=b.getContext()->getOrLoadDialect<subop::SubOperatorDialect>()->getMemberManager();for(auto [m,a]:llvm::zip(base.getValueMembers().getMembers(),t.getAliases().asArrayRef())){Value value=sums[a];auto expected=valueMembers.getType(m);if(value.getType()!=expected)value=b.create<arith::SIToFPOp>(loc,expected,value);values.push_back(value);}EntryStorageHelper vh(op,base.getValueMembers(),false,converter);vh.storeOrderedValues(denseField(b,loc,dst,scalarEntry,2),values,b,loc);
     auto& mm=b.getContext()->getOrLoadDialect<subop::SubOperatorDialect>()->getMemberManager();auto members=base.getKeyMembers().getMembers();SmallVector<Value> keys(members.size());Value remaining=index;
     for(size_t j=members.size();j-->0;){auto r=b.create<arith::ConstantIndexOp>(loc,base.getRadices()[j]);auto k=b.create<arith::RemUIOp>(loc,remaining,r);keys[j]=b.create<arith::IndexCastOp>(loc,mm.getType(members[j]),k);remaining=b.create<arith::DivUIOp>(loc,remaining,r);}
     EntryStorageHelper kh(op,base.getKeyMembers(),false,converter);kh.storeOrderedValues(denseField(b,loc,dst,scalarEntry,1),keys,b,loc);

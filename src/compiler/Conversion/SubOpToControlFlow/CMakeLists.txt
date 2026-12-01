@@ -5,6 +5,7 @@ add_mlir_conversion_library(MLIRSubOpToControlFlow
         ExplicitSIMD.cpp
         DenseAggregation.cpp
         DenseAggregationSchedule.cpp
+        DenseAggregationMath.cpp
 
         ADDITIONAL_HEADER_DIRS
         ../../../lingodb/compiler/Conversion/SubOpToControlFlow

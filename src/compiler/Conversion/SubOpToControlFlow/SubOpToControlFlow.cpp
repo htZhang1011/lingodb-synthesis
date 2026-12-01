@@ -4610,6 +4610,7 @@ void subop::createLowerSubOpPipeline(mlir::OpPassManager& pm) {
    pm.addPass(subop::createSpecializeParallelPass());
    pm.addPass(subop::createPrepareLoweringPass());
    pm.addPass(lingodb::compiler::createDenseAggregationSpecializationPass());
+      pm.addPass(lingodb::compiler::createDenseAggregationMathPass());
       pm.addPass(lingodb::compiler::createDenseAggregationSchedulePass());
    pm.addPass(subop::createLowerSubOpPass());
    pm.addPass(mlir::createCanonicalizerPass());

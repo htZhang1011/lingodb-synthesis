@@ -286,7 +286,7 @@ void ArrowToStdLoweringPass::runOnOperation() {
 
    target.addLegalDialect<cf::ControlFlowDialect>();
    // Scalar extraction from native vectors has no Arrow types to lower.
-   target.addDynamicallyLegalOp<LLVM::ExtractElementOp, LLVM::Prefetch>(opIsWithoutArrowTypes);
+   target.addDynamicallyLegalOp<LLVM::ExtractElementOp, LLVM::Prefetch, LLVM::FMAOp>(opIsWithoutArrowTypes);
 
    target.addDynamicallyLegalDialect<util::UtilDialect>(opIsWithoutArrowTypes);
    target.addDynamicallyLegalOp<mlir::func::FuncOp>([&](mlir::func::FuncOp op) {

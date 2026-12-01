@@ -1464,7 +1464,7 @@ void DBToStdLoweringPass::runOnOperation() {
    target.addDynamicallyLegalDialect<lingodb::compiler::dialect::arrow::ArrowDialect>(opIsWithoutDBTypes);
    target.addDynamicallyLegalDialect<arith::ArithDialect>(opIsWithoutDBTypes);
    // Explicit aggregation emits scalar lane extraction with no DB types.
-   target.addDynamicallyLegalOp<LLVM::ExtractElementOp, LLVM::Prefetch>(opIsWithoutDBTypes);
+   target.addDynamicallyLegalOp<LLVM::ExtractElementOp, LLVM::Prefetch, LLVM::FMAOp>(opIsWithoutDBTypes);
 
    target.addLegalDialect<cf::ControlFlowDialect>();
 

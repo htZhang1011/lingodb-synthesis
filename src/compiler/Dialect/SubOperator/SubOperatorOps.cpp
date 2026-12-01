@@ -1,3 +1,5 @@
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOps.h"
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorDialect.h"
 #include "lingodb/compiler/Dialect/TupleStream/ColumnManager.h"
@@ -1612,7 +1614,14 @@ mlir::LogicalResult subop::DenseAggregateScanOp::verify() {
  auto ret=mlir::dyn_cast<tuples::ReturnOp>(block.getTerminator());
  if(!ret||ret.getNumOperands()<3||!ret.getOperand(0).getType().isInteger(1)||!ret.getOperand(1).getType().isInteger(64))return emitOpError("expressions must yield predicate, group, additive inputs");
  auto& mm=getContext()->getOrLoadDialect<SubOperatorDialect>()->getMemberManager();
- for(auto [m,a]:llvm::zip(members,aliases))if(a<0||a+2>=ret.getNumOperands()||mm.getType(m)!=ret.getOperand(a+2).getType())return emitOpError("invalid alias type/index");
+ auto proof=(*this)->getAttrOfType<mlir::DenseI64ArrayAttr>("integer_reuse_bits");auto bound=(*this)->getAttrOfType<mlir::IntegerAttr>("snapshot_row_bound");
+ for(auto [m,a]:llvm::zip(members,aliases)){
+  if(a<0||a+2>=ret.getNumOperands())return emitOpError("invalid alias index");auto input=ret.getOperand(a+2);auto target=mm.getType(m);if(target==input.getType())continue;
+  auto ft=mlir::dyn_cast<mlir::FloatType>(target);unsigned precision=ft?(ft.isF64()?53:ft.isF32()?24:0):0;
+  if(!input.getType().isInteger(64)||!precision||!proof||!bound||bound.getInt()<0||proof.size()!=ret.getNumOperands()-2)return emitOpError("mixed alias requires exact integer proof");
+  auto bits=proof[a];if(bits<2||bits>32||precision<bits-1||uint64_t(bound.getInt())>(uint64_t(1)<<(precision-bits+1)))return emitOpError("integer reuse is not exactly representable");
+  auto root=input;while(auto ext=root.getDefiningOp<mlir::arith::ExtSIOp>())root=ext.getIn();if(!root.getType().isInteger(bits))return emitOpError("integer reuse proof does not match input expression");
+ }
  llvm::SmallVector<bool> used(ret.getNumOperands()-2,false);for(auto a:aliases)used[a]=true;
  if(llvm::any_of(used,[](bool b){return !b;}))return emitOpError("unused additive input");
  auto table=mlir::cast<TableType>(getTable().getType());
@@ -1623,7 +1632,7 @@ mlir::LogicalResult subop::DenseAggregateScanOp::verify() {
 
  int64_t groups=1;for(auto r:state.getBase().getRadices().asArrayRef()){if(r<=0||groups>64/r)return emitOpError("invalid group domain");groups*=r;}
  if(groups*(ret.getNumOperands()-1)*state.getWidth()*8>65536)return emitOpError("state exceeds 64 KiB budget");
- for(auto& op:block){if(&op==ret.getOperation())continue;if(op.getName().getDialectNamespace()!="arith"||op.getNumRegions()||op.getNumResults()!=1)return emitOpError("expressions must be scalar Arith");for(auto v:op.getOperands())if(v.getParentBlock()!=&block)return emitOpError("expression captures external value");}
+ for(auto& op:block){if(&op==ret.getOperation())continue;if((op.getName().getDialectNamespace()!="arith"&&!mlir::isa<mlir::LLVM::FMAOp>(op))||op.getNumRegions()||op.getNumResults()!=1)return emitOpError("expressions must be scalar Arith or explicit FMA");for(auto v:op.getOperands())if(v.getParentBlock()!=&block)return emitOpError("expression captures external value");}
  for(auto a:block.getArguments())if(!a.getType().isIntOrFloat()||a.getType().isInteger(1)||a.getType().getIntOrFloatBitWidth()>64)return emitOpError("unsupported input column type");
  return mlir::success();
 }

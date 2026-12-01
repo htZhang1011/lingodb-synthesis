@@ -1,0 +1,159 @@
+// The data-property and grouping rules are independent of the chosen join path.
+static bool containsUniqueKey(relalg::BaseTableOp base, const relalg::ColumnSet& columns) {
+   auto keys = base->getAttrOfType<mlir::ArrayAttr>("verified_unique_keys");
+   if (!keys) return false;
+   for (auto attr : keys) {
+      auto names = mlir::cast<mlir::ArrayAttr>(attr);
+      bool complete = !names.empty();
+      for (auto name : names) {
+         auto col = mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(mlir::cast<mlir::StringAttr>(name).getValue()));
+         if (!col || !columns.contains(&col.getColumn())) complete = false;
+      }
+      if (complete) return true;
+   }
+   return false;
+}
+static bool rewriteGroupKeys(relalg::AggregationOp agg, mlir::OpBuilder& b) {
+   if (agg->hasAttr("group_key_rewritten")) return false;
+   // Pure fact-side Maps may be between the join and aggregation.
+   llvm::SmallVector<relalg::MapOp> maps;
+   auto input = agg.getRel();
+   while (auto map = input.getDefiningOp<relalg::MapOp>()) {
+      if (!map->hasOneUse()) return false;
+      maps.push_back(map); input = map.getRel();
+   }
+   auto join = input.getDefiningOp<relalg::InnerJoinOp>();
+   if (!join || !join->hasOneUse()) return false;
+   auto lk = join->getAttrOfType<mlir::ArrayAttr>("leftHash"), rk = join->getAttrOfType<mlir::ArrayAttr>("rightHash");
+   if (!lk || !rk || lk.empty() || lk.size() != rk.size()) return false;
+   if (!mlir::cast<tuples::ReturnOp>(join.getPredicate().front().getTerminator()).getResults().empty()) return false;
+   auto* ctx = agg.getContext();
+   auto& cm = ctx->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+   for (bool swap : {false, true}) {
+      auto base = (swap ? join.getLeft() : join.getRight()).getDefiningOp<relalg::BaseTableOp>();
+      auto facts = swap ? join.getRight() : join.getLeft();
+      auto dk = swap ? lk : rk, fk = swap ? rk : lk;
+      if (!base || !base.getRestriction().filterDescription.empty()) continue;
+      relalg::ColumnSet joinKeys;
+      bool integerKeys = true;
+      for (auto k : dk) joinKeys.insert(&mlir::cast<tuples::ColumnRefAttr>(k).getColumn());
+      for (auto k : fk) integerKeys &= mlir::isa<mlir::IntegerType>(mlir::cast<tuples::ColumnRefAttr>(k).getColumn().type);
+      if (!integerKeys || !containsUniqueKey(base, joinKeys)) continue;
+      auto dimcols = base.getCreatedColumns();
+      bool safe = true;
+      for (auto map : maps) map.walk([&](tuples::GetColumnOp get) { if (dimcols.contains(&get.getAttr().getColumn())) safe = false; });
+      auto ret = mlir::cast<tuples::ReturnOp>(agg.getAggrFunc().front().getTerminator());
+      llvm::SmallVector<relalg::AggrFunc> combine;
+      for (auto v : ret.getResults()) {
+         if (auto fn = v.getDefiningOp<relalg::AggrFuncOp>()) {
+            if (dimcols.contains(&fn.getAttr().getColumn()) || fn.getRel() != agg.getAggrFunc().getArgument(0)) safe = false;
+            auto kind = fn.getFn();
+            if (kind != relalg::AggrFunc::sum && kind != relalg::AggrFunc::count && kind != relalg::AggrFunc::min && kind != relalg::AggrFunc::max) safe = false;
+            combine.push_back(kind == relalg::AggrFunc::count ? relalg::AggrFunc::sum : kind);
+         } else if (auto count = v.getDefiningOp<relalg::CountRowsOp>()) {
+            if (count.getRel() != agg.getAggrFunc().getArgument(0)) safe = false;
+            combine.push_back(relalg::AggrFunc::sum);
+         } else safe = false;
+      }
+      agg.walk([&](relalg::ProjectionOp) { safe = false; });
+      if (!safe) continue;
+      relalg::ColumnSet dimGroups, added;
+      llvm::SmallVector<mlir::Attribute> groups;
+      for (auto a : agg.getGroupByCols()) {
+         auto* c = &mlir::cast<tuples::ColumnRefAttr>(a).getColumn();
+         if (dimcols.contains(c)) dimGroups.insert(c);
+         else if (!added.contains(c)) { groups.push_back(a); added.insert(c); }
+      }
+      if (dimGroups.empty()) continue;
+      for (auto a : fk) {
+         auto* c = &mlir::cast<tuples::ColumnRefAttr>(a).getColumn();
+         if (!added.contains(c)) { groups.push_back(a); added.insert(c); }
+      }
+      bool bijective = containsUniqueKey(base, dimGroups);
+      mlir::OpBuilder::InsertionGuard guard(b);
+      if (bijective) {
+         if (maps.empty()) agg->setOperand(0, facts);
+         else maps.back()->setOperand(0, facts);
+         agg.setGroupByColsAttr(b.getArrayAttr(groups));
+         agg.getResult().replaceAllUsesWith(join.getResult());
+         join->setOperands(mlir::ValueRange{base.getResult(), agg.getResult()});
+         join->moveAfter(agg);
+         agg->setAttr("group_key_rewritten", b.getStringAttr("bijective"));
+      } else {
+         // K -> G only: partial state by K, then an obligatory final aggregate by G.
+         b.setInsertionPoint(agg);
+         auto partial = mlir::cast<relalg::AggregationOp>(b.clone(*agg.getOperation()));
+         llvm::SmallVector<mlir::Attribute> partialCols;
+         for (auto a : agg.getComputedCols()) {
+            auto old = mlir::cast<tuples::ColumnDefAttr>(a);
+            auto col = cm.createDef(cm.getUniqueScope("group_partial"), "value");
+            col.getColumn().type = old.getColumn().type; partialCols.push_back(col);
+         }
+         partial.setComputedColsAttr(b.getArrayAttr(partialCols));
+         partial.setGroupByColsAttr(b.getArrayAttr(groups));
+         partial->setAttr("group_key_rewritten", b.getStringAttr("partial"));
+         if (maps.empty()) partial->setOperand(0, facts);
+         else maps.back()->setOperand(0, facts);
+         join->setOperands(mlir::ValueRange{base.getResult(), partial.getResult()});
+         join->moveAfter(partial); agg->setOperand(0, join.getResult());
+         auto& block = agg.getAggrFunc().front();
+         while (!block.empty()) block.back().erase();
+         b.setInsertionPointToStart(&block);
+         llvm::SmallVector<mlir::Value> results;
+         for (auto [a, kind] : llvm::zip(partialCols, combine)) {
+            auto col = mlir::cast<tuples::ColumnDefAttr>(a);
+            results.push_back(b.create<relalg::AggrFuncOp>(agg.getLoc(), col.getColumn().type, kind, block.getArgument(0), cm.createRef(&col.getColumn())));
+         }
+         b.create<tuples::ReturnOp>(agg.getLoc(), results);
+         agg->setAttr("group_key_rewritten", b.getStringAttr("final"));
+      }
+      join->setAttr("leftHash", dk); join->setAttr("rightHash", fk);
+      join->setAttr("late_dimension", b.getUnitAttr());
+      return true;
+   }
+   return false;
+}
+class LateDimensionPass : public mlir::PassWrapper<LateDimensionPass, mlir::OperationPass<mlir::func::FuncOp>> {
+ public:
+   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LateDimensionPass)
+   llvm::StringRef getArgument() const override { return "relalg-group-key-properties"; }
+   void runOnOperation() override {
+      auto f = getOperation(); auto* ctx = &getContext(); mlir::OpBuilder b(ctx);
+      if (!f->hasAttr("dense_budget_worker")) return;
+      llvm::SmallVector<relalg::AggregationOp> aggs;
+      f.walk([&](relalg::AggregationOp a) { aggs.push_back(a); });
+      for (auto agg : aggs) rewriteGroupKeys(agg, b);
+      // Column identity and lossless integer widening preserve exact domains.
+      llvm::DenseMap<const tuples::Column*, mlir::DictionaryAttr> domains;
+      f.walk([&](relalg::BaseTableOp base) {
+         if (auto attrs = base->getAttrOfType<mlir::DictionaryAttr>("verified_domains")) for (auto a : attrs) {
+            if (auto col = mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(a.getName()))) domains[&col.getColumn()] = mlir::cast<mlir::DictionaryAttr>(a.getValue());
+         }
+      });
+      bool changed;
+      do {
+         changed = false;
+         f.walk([&](relalg::MapOp map) {
+            auto ret = mlir::cast<tuples::ReturnOp>(map.getPredicate().front().getTerminator());
+            for (auto [a, value] : llvm::zip(map.getComputedCols(), ret.getResults())) {
+               auto* dest = &mlir::cast<tuples::ColumnDefAttr>(a).getColumn();
+               if (domains.count(dest)) continue;
+               auto v = value;
+               if (auto cast = v.getDefiningOp<db::CastOp>()) {
+                  auto from = mlir::dyn_cast<mlir::IntegerType>(cast->getOperand(0).getType()), to = mlir::dyn_cast<mlir::IntegerType>(v.getType());
+                  if (!from || !to || from.getWidth() > to.getWidth()) continue;
+                  v = cast->getOperand(0);
+               }
+               if (auto get = v.getDefiningOp<tuples::GetColumnOp>()) {
+                  auto it = domains.find(&get.getAttr().getColumn());
+                  if (it != domains.end()) { domains[dest] = it->second; changed = true; }
+               }
+            }
+         });
+      } while (changed);
+      auto& cm = ctx->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+      llvm::SmallVector<mlir::Attribute> all;
+      for (auto [c, d] : domains) all.push_back(b.getDictionaryAttr({b.getNamedAttr("column", cm.createRef(c)), b.getNamedAttr("domain", d)}));
+      f->setAttr("verified_column_domains", b.getArrayAttr(all));
+   }
+};

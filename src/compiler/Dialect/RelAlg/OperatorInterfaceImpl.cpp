@@ -505,11 +505,18 @@ ColumnSet BaseTableOp::getCreatedColumns() {
 }
 relalg::FunctionalDependencies BaseTableOp::getFDs() {
    FunctionalDependencies dependencies;
-   if(auto pairs=(*this)->getAttrOfType<mlir::ArrayAttr>("verified_bijections")) for(auto attr:pairs) {
-      auto pair=mlir::cast<mlir::ArrayAttr>(attr);
-      auto k=mlir::dyn_cast_or_null<ColumnDefAttr>(getColumns().get(mlir::cast<mlir::StringAttr>(pair[0]).getValue()));
-      auto v=mlir::dyn_cast_or_null<ColumnDefAttr>(getColumns().get(mlir::cast<mlir::StringAttr>(pair[1]).getValue()));
-      if(k && v) {auto keys=ColumnSet::from(&k.getColumn()),values=ColumnSet::from(&v.getColumn());dependencies.insert(keys,values);dependencies.insert(values,keys);dependencies.setKey(keys);}
+   if (auto keys = (*this)->getAttrOfType<mlir::ArrayAttr>("verified_unique_keys")) {
+      for (auto attr : keys) {
+         auto names = mlir::cast<mlir::ArrayAttr>(attr);
+         ColumnSet key;
+         for (auto name : names) {
+            if (auto col = mlir::dyn_cast_or_null<ColumnDefAttr>(getColumns().get(mlir::cast<mlir::StringAttr>(name).getValue()))) key.insert(&col.getColumn());
+         }
+         if (key.size() != names.size()) continue;
+         auto values = getCreatedColumns(); values.remove(key);
+         dependencies.insert(key, values);
+         dependencies.setKey(key);
+      }
    }
 
    auto metaData = mlir::dyn_cast_or_null<relalg::TableMetaDataAttr>(getOperation()->getAttr("meta"));

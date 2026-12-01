@@ -9,6 +9,8 @@
 #include <arrow/api.h>
 #include <nlohmann/json.hpp>
 #include <fstream>
+#include <filesystem>
+#include <set>
 #include <unordered_set>
 namespace {
 using namespace lingodb::compiler::dialect;

@@ -8,6 +8,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include <cstdlib>
 #include <optional>
+#include "llvm/ADT/DenseSet.h"
 #include <string_view>
 using namespace mlir;
 namespace subop=lingodb::compiler::dialect::subop;
@@ -28,13 +29,17 @@ std::optional<uint64_t> rowBound(subop::DenseAggregateScanOp op,lingodb::catalog
 bool isOne(Value v){auto c=v.getDefiningOp<arith::ConstantOp>();if(!c)return false;auto a=dyn_cast<FloatAttr>(c.getValue());return a&&a.getValue().isExactlyValue(1.0);}
 void arithmetic(subop::DenseAggregateScanOp op){
  OpBuilder b(op.getContext());auto loc=op.getLoc();auto& block=op.getExpressions().front();SmallVector<Operation*> ops;for(auto& x:block.without_terminator())ops.push_back(&x);unsigned divisions=0,fmas=0;
- for(auto* old:ops)if(auto div=dyn_cast<arith::DivFOp>(old)){
+ // Keep predicate and group-key semantics strict, including computations
+ // shared with aggregate inputs. Relax only the additive payload expressions.
+ llvm::DenseSet<Operation*> protectedOps;SmallVector<Value> pending{block.getTerminator()->getOperand(0),block.getTerminator()->getOperand(1)};
+ while(!pending.empty()){auto v=pending.pop_back_val();auto* def=v.getDefiningOp();if(def&&def->getBlock()==&block&&protectedOps.insert(def).second)pending.append(def->getOperands().begin(),def->getOperands().end());}
+ for(auto* old:ops)if(!protectedOps.contains(old))if(auto div=dyn_cast<arith::DivFOp>(old)){
   auto c=div.getRhs().getDefiningOp<arith::ConstantOp>();if(!c)continue;auto f=dyn_cast<FloatAttr>(c.getValue());if(!f||!f.getValue().isFinite()||f.getValue().isZero())continue;
   auto inverse=llvm::APFloat::getOne(f.getValue().getSemantics());inverse.divide(f.getValue(),llvm::APFloat::rmNearestTiesToEven);if(!inverse.isFinite()||inverse.isZero())continue;
   b.setInsertionPoint(div);auto k=b.create<arith::ConstantOp>(loc,FloatAttr::get(f.getType(),inverse));auto mul=b.create<arith::MulFOp>(loc,div.getLhs(),k);div.replaceAllUsesWith(mul.getResult());div.erase();++divisions;
  }
  ops.clear();for(auto& x:block.without_terminator())ops.push_back(&x);
- for(auto* old:ops)if(auto mul=dyn_cast<arith::MulFOp>(old)){
+ for(auto* old:ops)if(!protectedOps.contains(old))if(auto mul=dyn_cast<arith::MulFOp>(old)){
   Value x,y;bool negate=false;
   for(unsigned swap=0;swap<2&&!x;++swap){auto candidate=mul->getOperand(swap),factor=mul->getOperand(1-swap);
    if(auto add=candidate.getDefiningOp<arith::AddFOp>()){if(isOne(add.getLhs())){x=factor;y=add.getRhs();}else if(isOne(add.getRhs())){x=factor;y=add.getLhs();}}

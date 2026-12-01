@@ -38,6 +38,9 @@
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TargetSelect.h"
@@ -566,8 +569,48 @@ static bool lowerToLLVMDialect(mlir::ModuleOp& moduleOp, std::shared_ptr<executi
    }
 }
 
+utility::GlobalSetting<std::string> llvmPipeline("system.llvm.pipeline", "standard");
+utility::GlobalSetting<std::string> llvmIRFile("system.llvm.ir_file", "");
+
+static llvm::Error performStandardLLVMPasses(llvm::Module* module) {
+   auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
+   if (!host) return host.takeError();
+   auto machine = host->createTargetMachine();
+   if (!machine) return machine.takeError();
+   for (auto& f : *module) if (!f.isDeclaration()) {
+      f.addFnAttr("target-cpu", (*machine)->getTargetCPU());
+      f.addFnAttr("target-features", (*machine)->getTargetFeatureString());
+   }
+   llvm::PipelineTuningOptions tuning;
+   tuning.LoopVectorization = true;
+   tuning.SLPVectorization = true;
+   llvm::PassBuilder builder(machine->get(), tuning);
+   llvm::LoopAnalysisManager loops;
+   llvm::FunctionAnalysisManager functions;
+   llvm::CGSCCAnalysisManager cgscc;
+   llvm::ModuleAnalysisManager modules;
+   builder.registerModuleAnalyses(modules);
+   builder.registerCGSCCAnalyses(cgscc);
+   builder.registerFunctionAnalyses(functions);
+   builder.registerLoopAnalyses(loops);
+   builder.crossRegisterProxies(loops, functions, cgscc, modules);
+   auto pipeline = builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+   pipeline.run(*module, modules);
+   if (llvm::verifyModule(*module, &llvm::errs())) return makeStringError("invalid optimized LLVM module");
+   return llvm::Error::success();
+}
+static llvm::Error dumpOptimizedLLVM(llvm::Module* module) {
+   if (llvmIRFile.getValue().empty()) return llvm::Error::success();
+   std::error_code error;
+   llvm::raw_fd_ostream file(llvmIRFile.getValue(), error, llvm::sys::fs::OF_Text);
+   if (error) return llvm::errorCodeToError(error);
+   module->print(file, nullptr);
+   return llvm::Error::success();
+}
 static llvm::Error performDefaultLLVMPasses(llvm::Module* module) {
    utility::Tracer::Trace trace(llvmOpt);
+   if (llvmPipeline.getValue() != "standard" && llvmPipeline.getValue() != "legacy") return makeStringError("unknown LLVM pipeline; expected standard or legacy");
+   // Preserve the established canonicalization before the standard pipeline.
    llvm::legacy::FunctionPassManager funcPM(module);
    funcPM.add(llvm::createInstructionCombiningPass());
    funcPM.add(llvm::createReassociatePass());
@@ -581,7 +624,10 @@ static llvm::Error performDefaultLLVMPasses(llvm::Module* module) {
       }
    }
    funcPM.doFinalization();
-   return llvm::Error::success();
+   if (llvmPipeline.getValue() == "standard") {
+      if (auto error = performStandardLLVMPasses(module)) return error;
+   }
+   return dumpOptimizedLLVM(module);
 }
 
 static void executeCmd(const std::string& cmd, execution::Error& error) {

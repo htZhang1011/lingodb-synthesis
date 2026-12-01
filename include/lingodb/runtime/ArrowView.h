@@ -28,5 +28,9 @@ struct BatchView {
    const ArrayView** arrays;
    bool contiguous = false; // selection is the identity [0, length)
 };
+// DenseAggregateScan lowering uses the same x86-64 fixed-width scan ABI.
+static_assert(sizeof(void*) == 8);
+static_assert(offsetof(ArrayView, offset) == 16 && offsetof(ArrayView, buffers) == 40);
+static_assert(offsetof(BatchView, offset) == 8 && offsetof(BatchView, selectionVector) == 16 && offsetof(BatchView, arrays) == 24 && offsetof(BatchView, contiguous) == 32);
 } // namespace lingodb::runtime
 #endif //LINGODB_RUNTIME_ARROWVIEW_H

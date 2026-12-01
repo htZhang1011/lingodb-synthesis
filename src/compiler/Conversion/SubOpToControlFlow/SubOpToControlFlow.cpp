@@ -1,4 +1,5 @@
 #include "lingodb/compiler/Conversion/SubOpToControlFlow/SubOpToControlFlowPass.h"
+#include "lingodb/compiler/Conversion/SubOpToControlFlow/DenseAggregation.h"
 
 #include "lingodb/compiler/Conversion/UtilToLLVM/Passes.h"
 #include "lingodb/compiler/Dialect/Arrow/IR/ArrowDialect.h"
@@ -4318,6 +4319,8 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    patterns.insertPattern<MergeThreadLocalSimpleState>(typeConverter, ctxt);
    patterns.insertPattern<MergeThreadLocalHashMap>(typeConverter, ctxt);
    patterns.insertPattern<CreateOpenHtFragmentLowering>(typeConverter, ctxt);
+   patterns.insertPattern<CreateDenseAggregationLowering>(typeConverter, ctxt);
+   patterns.insertPattern<DenseAggregateScanLowering>(typeConverter, ctxt);
    patterns.insertPattern<CreateDenseMapLowering>(typeConverter, ctxt);
    patterns.insertPattern<LookupDenseMapLowering>(typeConverter, ctxt);
    patterns.insertPattern<ScanDenseMapLowering>(typeConverter, ctxt);
@@ -4424,6 +4427,7 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    typeConverter.addConversion([&](subop::SimpleStateType t) -> Type {
       return util::RefType::get(t.getContext(), EntryStorageHelper(nullptr, t.getMembers(), t.hasLock(), &typeConverter).getStorageType());
    });
+   typeConverter.addConversion([&](subop::DenseAggregationStateType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
    typeConverter.addConversion([&](subop::DenseMapType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
    typeConverter.addConversion([&](subop::DenseMapEntryRefType t) -> Type {return util::RefType::get(denseEntry(t.getState(),&typeConverter));});
    typeConverter.addConversion([&](subop::HashMapType t) -> Type {
@@ -4605,6 +4609,7 @@ void subop::createLowerSubOpPipeline(mlir::OpPassManager& pm) {
    pm.addNestedPass<mlir::func::FuncOp>(subop::createParallelizePass());
    pm.addPass(subop::createSpecializeParallelPass());
    pm.addPass(subop::createPrepareLoweringPass());
+   pm.addPass(lingodb::compiler::createDenseAggregationSpecializationPass());
    pm.addPass(subop::createLowerSubOpPass());
    pm.addPass(mlir::createCanonicalizerPass());
    pm.addPass(mlir::createCSEPass());

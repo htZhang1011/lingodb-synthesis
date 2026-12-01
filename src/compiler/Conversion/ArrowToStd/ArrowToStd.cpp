@@ -1,3 +1,4 @@
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "lingodb/compiler/Conversion/ArrowToStd/ArrowToStd.h"
 #include "lingodb/compiler/Conversion/UtilToLLVM/Passes.h"
 #include "lingodb/compiler/Dialect/Arrow/IR/ArrowDialect.h"
@@ -284,6 +285,8 @@ void ArrowToStdLoweringPass::runOnOperation() {
    target.addDynamicallyLegalDialect<arith::ArithDialect>(opIsWithoutArrowTypes);
 
    target.addLegalDialect<cf::ControlFlowDialect>();
+   // Scalar extraction from native vectors has no Arrow types to lower.
+   target.addDynamicallyLegalOp<LLVM::ExtractElementOp>(opIsWithoutArrowTypes);
 
    target.addDynamicallyLegalDialect<util::UtilDialect>(opIsWithoutArrowTypes);
    target.addDynamicallyLegalOp<mlir::func::FuncOp>([&](mlir::func::FuncOp op) {

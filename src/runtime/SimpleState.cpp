@@ -29,3 +29,11 @@ uint8_t* lingodb::runtime::SimpleState::merge(lingodb::runtime::ThreadLocal* thr
    trace.stop();
    return first;
 }
+uint8_t* lingodb::runtime::SimpleState::mergeFinalized(ThreadLocal* local, uint8_t* (*finalize)(uint8_t*), void (*combine)(uint8_t*, uint8_t*)) {
+   uint8_t* first=nullptr;
+   for(auto* partial:local->getThreadLocalValues<uint8_t>()) if(partial) {
+      auto* scalar=finalize(partial);
+      if(first) combine(first,scalar); else first=scalar;
+   }
+   return first;
+}

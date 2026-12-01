@@ -883,7 +883,7 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
       auto startJIT = std::chrono::high_resolution_clock::now();
       utility::Tracer::Trace traceCodeGen(llvmCodeGen);
 
-      auto maybeEngine = LLVMBackend::create(moduleOp, {.llvmModuleBuilder = convertFn, .transformer = optimizeFn, .jitCodeGenOptLevel = optimize ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None, .enableObjectDump = false});
+      auto maybeEngine = LLVMBackend::create(moduleOp, {.llvmModuleBuilder = convertFn, .transformer = optimizeFn, .jitCodeGenOptLevel = optimize ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None, .enableObjectDump = std::getenv("LINGODB_JIT_OBJECT_FILE") != nullptr});
       if (!maybeEngine) {
          error.emit() << "Could not create execution engine";
          return;
@@ -896,6 +896,7 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
          return;
       }
 
+      if (const char* path=std::getenv("LINGODB_JIT_OBJECT_FILE")) engine->dumpToObjectFile(path);
       auto mainFunc = reinterpret_cast<execution::mainFnType>(mainFnLookupResult.get());
       traceCodeGen.stop();
       auto endJIT = std::chrono::high_resolution_clock::now();

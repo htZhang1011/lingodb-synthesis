@@ -13,6 +13,7 @@ static mlir::Value denseSlot(SubOpRewriter& b,mlir::Location loc,mlir::Value ptr
 static mlir::Value denseField(SubOpRewriter& b,mlir::Location loc,mlir::Value slot,mlir::TupleType entry,int i) {
    return b.create<util::TupleElementPtrOp>(loc,util::RefType::get(entry.getType(i)),slot,i);
 }
+#include "DenseAggregationLowering.inc"
 class CreateDenseMapLowering : public SubOpConversionPattern<subop::GenericCreateOp> {
  public:using SubOpConversionPattern<subop::GenericCreateOp>::SubOpConversionPattern;
  LogicalResult matchAndRewrite(subop::GenericCreateOp op,OpAdaptor adaptor,SubOpRewriter& b) const override {
@@ -87,7 +88,9 @@ class MergeDenseMapLowering : public SubOpConversionPattern<subop::MergeOp> {
       });b.create<mlir::func::ReturnOp>(loc);
    });
    auto ptr=b.create<mlir::func::ConstantOp>(loc,fn.getFunctionType(),mlir::SymbolRefAttr::get(b.getStringAttr(fn.getSymName())));
-   b.replaceOp(op,rt::SimpleState::merge(b,loc)({adaptor.getThreadLocal(),ptr})[0]);return success();
+   if(auto lane=mlir::dyn_cast<subop::DenseAggregationStateType>(mlir::cast<subop::ThreadLocalType>(op.getThreadLocal().getType()).getWrapped())){
+      auto finalize=finalizeDenseLanes(b,loc,op,lane,typeConverter);b.replaceOp(op,rt::SimpleState::mergeFinalized(b,loc)({adaptor.getThreadLocal(),finalize,ptr})[0]);
+   }else b.replaceOp(op,rt::SimpleState::merge(b,loc)({adaptor.getThreadLocal(),ptr})[0]);return success();
  }
 };
 static mlir::LogicalResult verifyDenseSubOps(mlir::ModuleOp module){

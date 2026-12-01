@@ -231,6 +231,12 @@ def DenseMap : SubOperator_Type<"DenseMap", "dense_map",[State,LookupAbleState]>
     let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `,` $radices `>`";
     let extraClassDeclaration = [{ StateMembersAttr getMembers(); }];
 }
+// Worker-local lane partial sums; aliases map public aggregate fields to shared sums.
+def DenseAggregationState : SubOperator_Type<"DenseAggregationState", "dense_aggregation_state",[State]> {
+    let parameters = (ins "DenseMapType":$base,"unsigned":$width,"mlir::DenseI64ArrayAttr":$aliases);
+    let assemblyFormat = "`<` $base `,` $width `,` $aliases `>`";
+    let extraClassDeclaration = [{ StateMembersAttr getMembers(){return getBase().getMembers();} }];
+}
 def DenseMapEntryRef : SubOperator_Type<"DenseMapEntryRef", "dense_map_entry_ref",[StateEntryReference]> {
     let parameters = (ins "DenseMapType":$state);
     let assemblyFormat = "`<` $state `>`";
@@ -1038,6 +1044,29 @@ def NestedExecutionGroupReturnOp : SubOperator_Op<"nested_execution_group_return
    let summary = "nested execution group return";
    let arguments = (ins Variadic<AnyType>:$inputs);
    let assemblyFormat = [{ ($inputs^ `:` type($inputs))? attr-dict-with-keyword }];
+}
+
+
+// Created after parallelization; the region maps scalar columns to
+// (predicate, flattened group id, distinct additive aggregate inputs).
+def DenseAggregateScanOp : SubOperator_Op<"dense_aggregate_scan", [SubOperator]> {
+    let summary = "scan into worker-local lane-partitioned additive aggregates";
+    let description = [{
+      The scalar region takes the named non-null fixed-width table columns and
+      yields (predicate:i1, group:i64, additive inputs...). For each selected row
+      it adds the inputs to the corresponding worker-local group's partials and
+      marks the group present. The group must be in the certified DenseMap domain.
+      State aliases map original scalar aggregate members to shared inputs.
+      Scalar tails and non-contiguous selection obey the same update semantics.
+      Floating state permits reassociation, but not reciprocal approximation or
+      contraction. Finalization sums lanes once per worker before ordinary merge.
+      This terminal scan replaces a complete linear scan-to-reduce pipeline;
+      it does not materialize a tuple stream or encode a particular SQL query.
+    }];
+    let arguments = (ins AnyType:$table,AnyType:$state,StrArrayAttr:$columns,BoolAttr:$parallel);
+    let regions = (region SizedRegion<1>:$expressions);
+    let assemblyFormat = [{ $table `,` $state `columns` $columns `parallel` $parallel `:` type($table) `,` type($state) $expressions attr-dict }];
+    let hasVerifier = 1;
 }
 
 #endif // LINGODB_DIALECT_SubOperator_IR_OPS

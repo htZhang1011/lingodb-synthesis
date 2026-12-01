@@ -1,4 +1,5 @@
 #include "lingodb/compiler/Conversion/SubOpToControlFlow/ExplicitSIMD.h"
+#include "lingodb/compiler/Conversion/SubOpToControlFlow/DenseAggregation.h"
 #include "lingodb/execution/Execution.h"
 
 #include "lingodb/catalog/IndexCatalogEntry.h"
@@ -137,6 +138,7 @@ class SubOpLoweringStep : public LoweringStep {
          optSubOpPm.addPass(subop::createSpecializeParallelPass());
       }
       optSubOpPm.addPass(subop::createPrepareLoweringPass());
+      optSubOpPm.addPass(lingodb::compiler::createDenseAggregationSpecializationPass());
       if (mlir::failed(optSubOpPm.run(moduleOp))) {
          error.emit() << "Lowering of Sub-Operators to imperative operations failed";
          return;

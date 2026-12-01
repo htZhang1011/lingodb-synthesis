@@ -225,7 +225,8 @@ class StoreOpLowering : public OpConversionPattern<util::StoreOp> {
       if (adaptor.getIdx()) {
          elementPtr = rewriter.create<LLVM::GEPOp>(op->getLoc(), elementPtr.getType(), elemType, elementPtr, adaptor.getIdx());
       }
-      rewriter.replaceOpWithNewOp<LLVM::StoreOp>(op, adaptor.getVal(), elementPtr);
+      auto store=rewriter.replaceOpWithNewOp<LLVM::StoreOp>(op, adaptor.getVal(), elementPtr);
+      if (mlir::isa<mlir::VectorType>(elemType)) store.setAlignment(1);
       return success();
    }
 };

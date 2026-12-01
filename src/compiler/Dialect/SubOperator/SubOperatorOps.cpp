@@ -1601,6 +1601,33 @@ mlir::Operation* subop::GenerateOp::cloneSubOp(mlir::OpBuilder& builder, mlir::I
    mapResults(mapping, this->getOperation(), newOp.getOperation());
    return newOp;
 }
+mlir::LogicalResult subop::DenseAggregateScanOp::verify() {
+ auto state=mlir::dyn_cast<DenseAggregationStateType>(getState().getType());
+ if(!state||!mlir::isa<TableType>(getTable().getType()))return emitOpError("requires table and dense_aggregation_state");
+ if(state.getWidth()!=4)return emitOpError("only width 4 is supported");
+ auto aliases=state.getAliases().asArrayRef();auto members=state.getBase().getValueMembers().getMembers();
+ if(aliases.size()!=members.size()||aliases.empty())return emitOpError("invalid state aliases");
+ auto& block=getExpressions().front();
+ if(block.getNumArguments()!=getColumns().size())return emitOpError("column/signature mismatch");
+ auto ret=mlir::dyn_cast<tuples::ReturnOp>(block.getTerminator());
+ if(!ret||ret.getNumOperands()<3||!ret.getOperand(0).getType().isInteger(1)||!ret.getOperand(1).getType().isInteger(64))return emitOpError("expressions must yield predicate, group, additive inputs");
+ auto& mm=getContext()->getOrLoadDialect<SubOperatorDialect>()->getMemberManager();
+ for(auto [m,a]:llvm::zip(members,aliases))if(a<0||a+2>=ret.getNumOperands()||mm.getType(m)!=ret.getOperand(a+2).getType())return emitOpError("invalid alias type/index");
+ llvm::SmallVector<bool> used(ret.getNumOperands()-2,false);for(auto a:aliases)used[a]=true;
+ if(llvm::any_of(used,[](bool b){return !b;}))return emitOpError("unused additive input");
+ auto table=mlir::cast<TableType>(getTable().getType());
+ for(auto [name,arg]:llvm::zip(getColumns(),block.getArguments())){
+  bool found=false;for(auto m:table.getMembers().getMembers())if(mm.getName(m)==mlir::cast<mlir::StringAttr>(name).getValue() && mm.getType(m)==arg.getType())found=true;
+  if(!found)return emitOpError("column not present in table with declared type");
+ }
+
+ int64_t groups=1;for(auto r:state.getBase().getRadices().asArrayRef()){if(r<=0||groups>64/r)return emitOpError("invalid group domain");groups*=r;}
+ if(groups*(ret.getNumOperands()-1)*32>65536)return emitOpError("state exceeds 64 KiB budget");
+ for(auto& op:block){if(&op==ret.getOperation())continue;if(op.getName().getDialectNamespace()!="arith"||op.getNumRegions()||op.getNumResults()!=1)return emitOpError("expressions must be scalar Arith");for(auto v:op.getOperands())if(v.getParentBlock()!=&block)return emitOpError("expression captures external value");}
+ for(auto a:block.getArguments())if(!a.getType().isIntOrFloat()||a.getType().isInteger(1)||a.getType().getIntOrFloatBitWidth()>64)return emitOpError("unsupported input column type");
+ return mlir::success();
+}
+
 #define GET_OP_CLASSES
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOps.cpp.inc"
 

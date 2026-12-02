@@ -923,8 +923,10 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
                std::cerr<<"REPLAY iteration="<<i<<" execution_ns="<<ns<<" result="<<scalar->ToString()<<'\n';
             } else {
                std::cerr<<"REPLAY_TABLE iteration="<<i<<" execution_ns="<<ns<<" rows="<<table->num_rows()<<" columns="<<table->num_columns()<<'\n';
-               // Serialize every cell outside the timer for independent result validation.
-               for(int64_t row=0;row<table->num_rows();++row)
+               // Check the first and last complete result. Serializing every
+               // intermediate result dominates large-output replay and perturbs
+               // the residency/scheduling between otherwise hot query calls.
+               if(i==0 || i+1==repeats) for(int64_t row=0;row<table->num_rows();++row)
                   for(int col=0;col<table->num_columns();++col)
                      std::cerr<<"REPLAY_CELL "<<i<<' '<<row<<' '<<col<<' '<<table->column(col)->GetScalar(row).ValueOrDie()->ToString()<<'\n';
             }

@@ -968,7 +968,13 @@ class CastOpLowering : public OpConversionPattern<db::CastOp> {
             return success();
          }
       } else if (auto floatType = mlir::dyn_cast_or_null<FloatType>(scalarSourceType)) {
-         if (getIntegerWidth(scalarTargetType, false)) {
+         if (auto targetFloat = mlir::dyn_cast<FloatType>(scalarTargetType)) {
+            if (floatType.getWidth() < targetFloat.getWidth())
+               rewriter.replaceOpWithNewOp<arith::ExtFOp>(op, convertedTargetType, value);
+            else
+               rewriter.replaceOpWithNewOp<arith::TruncFOp>(op, convertedTargetType, value);
+            return success();
+         } else if (getIntegerWidth(scalarTargetType, false)) {
             value = rewriter.replaceOpWithNewOp<arith::FPToSIOp>(op, convertedTargetType, value);
             return success();
          } else if (auto decimalTargetType = mlir::dyn_cast_or_null<db::DecimalType>(scalarTargetType)) {

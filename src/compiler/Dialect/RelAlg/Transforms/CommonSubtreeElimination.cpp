@@ -331,9 +331,14 @@ class CommonSubtreeElimination : public mlir::PassWrapper<CommonSubtreeEliminati
             if (auto it = leaderCols.find(physName); it != leaderCols.end()) {
                lDef = mlir::cast<tuples::ColumnDefAttr>(it->second);
             } else {
-               leaderCols[physName] = dDef;
+               // A virtual merge does not merge scan occurrences. Give the
+               // additional projection its own identity; sharing dDef makes a
+               // self-join read the other alias's row after column folding.
+               auto& cm = leader->getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+               lDef = cm.createDef(cm.getUniqueScope("cse_scan"), physName.str());
+               lDef.getColumn().type = dDef.getColumn().type;
+               leaderCols[physName] = lDef;
                leaderChanged = true;
-               lDef = dDef;
             }
 
             if (dDef.getColumnPtr() && lDef.getColumnPtr() && dDef.getColumnPtr() != lDef.getColumnPtr()) {
@@ -526,11 +531,14 @@ class CommonSubtreeElimination : public mlir::PassWrapper<CommonSubtreeEliminati
                }
 
                if (!exists) {
-                  newCols.emplace_back(physName, dDef);
+                  auto& cm = leader->getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+                  auto fresh = cm.createDef(cm.getUniqueScope("cse_scan"), physName.str());
+                  fresh.getColumn().type = dDef.getColumn().type;
+                  newCols.emplace_back(physName, fresh);
                   llvm::sort(newCols, [](const auto& a, const auto& b) { return a.getName().strref() < b.getName().strref(); });
                   lBase.setColumnsAttr(mlir::DictionaryAttr::get(lBase.getContext(), newCols));
-                  lCol = dDef.getColumnPtr();
-                  lName = dDef.getName();
+                  lCol = fresh.getColumnPtr();
+                  lName = fresh.getName();
                } else {
                   lCol = existingLDef.getColumnPtr();
                   lName = existingLDef.getName();

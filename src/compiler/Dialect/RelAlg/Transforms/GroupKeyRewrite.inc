@@ -41,11 +41,24 @@ static bool rewriteGroupKeys(relalg::AggregationOp agg, mlir::OpBuilder& b) {
       if (!integerKeys || !containsUniqueKey(base, joinKeys)) continue;
       auto dimcols = base.getCreatedColumns();
       bool safe = true;
+      // SimplifyAggregations may already have replaced dependent GROUP BY
+      // attributes with ANY. Recover the same FD rewrite for that canonical
+      // shape, but only when the retained dimension groups contain a unique key.
+      auto originalGroups=relalg::ColumnSet::fromArrayAttr(agg.getGroupByCols());
+      bool uniqueDimGroup=containsUniqueKey(base,originalGroups);
+      llvm::SmallVector<mlir::Attribute> lateAttributes,keptComputed;
+      llvm::SmallVector<mlir::Value> keptResults;
+      llvm::SmallVector<mlir::Operation*> removedAny;
       for (auto map : maps) map.walk([&](tuples::GetColumnOp get) { if (dimcols.contains(&get.getAttr().getColumn())) safe = false; });
       auto ret = mlir::cast<tuples::ReturnOp>(agg.getAggrFunc().front().getTerminator());
       llvm::SmallVector<relalg::AggrFunc> combine;
-      for (auto v : ret.getResults()) {
+      for (auto [v,computed] : llvm::zip(ret.getResults(),agg.getComputedCols())) {
          if (auto fn = v.getDefiningOp<relalg::AggrFuncOp>()) {
+            if(fn.getFn()==relalg::AggrFunc::any && uniqueDimGroup && dimcols.contains(&fn.getAttr().getColumn()) && fn.getRel()==agg.getAggrFunc().getArgument(0)) {
+               auto def=mlir::cast<tuples::ColumnDefAttr>(computed);
+               lateAttributes.push_back(tuples::ColumnDefAttr::get(ctx,def.getName(),def.getColumnPtr(),b.getArrayAttr({fn.getAttr()})));
+               removedAny.push_back(fn);continue;
+            }
             if (dimcols.contains(&fn.getAttr().getColumn()) || fn.getRel() != agg.getAggrFunc().getArgument(0)) safe = false;
             auto kind = fn.getFn();
             if (kind != relalg::AggrFunc::sum && kind != relalg::AggrFunc::count && kind != relalg::AggrFunc::min && kind != relalg::AggrFunc::max) safe = false;
@@ -54,6 +67,7 @@ static bool rewriteGroupKeys(relalg::AggregationOp agg, mlir::OpBuilder& b) {
             if (count.getRel() != agg.getAggrFunc().getArgument(0)) safe = false;
             combine.push_back(relalg::AggrFunc::sum);
          } else safe = false;
+         keptComputed.push_back(computed);keptResults.push_back(v);
       }
       agg.walk([&](relalg::ProjectionOp) { safe = false; });
       if (!safe) continue;
@@ -79,6 +93,14 @@ static bool rewriteGroupKeys(relalg::AggregationOp agg, mlir::OpBuilder& b) {
          join->setOperands(mlir::ValueRange{base.getResult(), agg.getResult()});
          join->moveAfter(agg);
          agg->setAttr("group_key_rewritten", b.getStringAttr("bijective"));
+         if(!lateAttributes.empty()) {
+            agg.setComputedColsAttr(b.getArrayAttr(keptComputed));ret->setOperands(keptResults);
+            for(auto* op:removedAny)op->erase();
+            b.setInsertionPointAfter(join);
+            auto rename=b.create<relalg::RenamingOp>(agg.getLoc(),join.getResult(),b.getArrayAttr(lateAttributes));
+            join.getResult().replaceAllUsesExcept(rename.getResult(),rename);
+            agg->setAttr("restored_fd_any",b.getUnitAttr());
+         }
       } else {
          // K -> G only: partial state by K, then an obligatory final aggregate by G.
          b.setInsertionPoint(agg);

@@ -57,29 +57,7 @@ static void forceCSRPartial(mlir::func::FuncOp function,const nlohmann::json& sp
       agg.getResult().replaceAllUsesWith(nested.getResult());agg->moveBefore(body,body->end());
       b.setInsertionPointToEnd(body);b.create<tuples::ReturnOp>(nested.getLoc(),agg.getResult());++count;
    }
-   // A forced path may leave stale estimates on its downstream hash join.
-   // Explicit optional policy: build a tiny base dimension, and stream partial
-   // results through it. This changes no relational/multiplicity semantics.
-   if(spec.value("prefer_small_dimension_build",false)) {
-      function.walk([&](relalg::InnerJoinOp join) {
-         if(!join->hasAttr("useHashJoin") || !join->hasAttr("leftHash") || !join->hasAttr("rightHash")) return;
-         auto base=join.getRight().getDefiningOp<relalg::BaseTableOp>();
-         if(!base) return;
-         auto rows=base->getAttrOfType<mlir::FloatAttr>("rows");
-         if(!rows || rows.getValueAsDouble()>1024) return;
-         mlir::Value input=join.getLeft();
-         while(auto unary=mlir::dyn_cast_or_null<Operator>(input.getDefiningOp())) {
-            if(auto nested=mlir::dyn_cast<relalg::NestedOp>(unary.getOperation())) {
-               if(!nested->hasAttr("csr_partial")) return;
-               auto oldLeft=join.getLeft();join->setOperand(0,join.getRight());join->setOperand(1,oldLeft);
-               auto oldKey=join->getAttr("leftHash");join->setAttr("leftHash",join->getAttr("rightHash"));join->setAttr("rightHash",oldKey);
-               join->setAttr("csr_small_dimension_build",mlir::UnitAttr::get(ctx));return;
-            }
-            if(!mlir::isa<relalg::MapOp,relalg::RenamingOp>(unary.getOperation())) return;
-            input=unary->getOperand(0);
-         }
-      });
-   }
+   preferSmallCSRDimensionBuild(function,spec);
    if(count!=1 && std::getenv("LINGODB_CSR_TRACE")) function.dump();
    if(count!=1) throw std::runtime_error("forced CSR partial requires exactly one supported Aggregate(Join); found "+std::to_string(count));
 }

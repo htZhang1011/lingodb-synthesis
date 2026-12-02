@@ -1,4 +1,5 @@
 #include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgOps.h"
+#include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgOpsInterfaces.h"
 #include "lingodb/compiler/Dialect/RelAlg/Passes.h"
 #include "lingodb/compiler/Dialect/DB/IR/DBOps.h"
 #include "lingodb/compiler/Dialect/TupleStream/TupleStreamOps.h"
@@ -99,6 +100,27 @@ static void moveRestrictions(relalg::BaseTableOp base,PredicateOp group) {
       ret->setOperands(condition);
    }
    base.getProperties<>().restriction.filterDescription.clear();
+}
+// Reuse the existing tiny-dimension build policy for partial and streaming CSR.
+// It is explicitly requested by the manifest; no cardinality proof is assumed.
+static void preferSmallCSRDimensionBuild(mlir::func::FuncOp function,const nlohmann::json& spec) {
+   if(!spec.value("prefer_small_dimension_build",false))return;
+   std::function<bool(mlir::Value)> fromCSR=[&](mlir::Value value) {
+      auto* op=value.getDefiningOp();if(!op)return false;
+      if(op->hasAttr("csr_partial")||op->hasAttr("csr_join"))return true;
+      if(mlir::isa<relalg::MapOp,relalg::RenamingOp>(op))return fromCSR(op->getOperand(0));
+      if(auto join=mlir::dyn_cast<relalg::InnerJoinOp>(op))return fromCSR(join.getLeft())||fromCSR(join.getRight());
+      return false;
+   };
+   function.walk([&](relalg::InnerJoinOp join) {
+      if(join->hasAttr("csr_join")||!join->hasAttr("useHashJoin")||!join->hasAttr("leftHash")||!join->hasAttr("rightHash"))return;
+      auto base=join.getRight().getDefiningOp<relalg::BaseTableOp>();if(!base)return;
+      auto rows=base->getAttrOfType<mlir::FloatAttr>("rows");
+      if(!rows||rows.getValueAsDouble()>1024||!fromCSR(join.getLeft()))return;
+      auto left=join.getLeft();join->setOperand(0,join.getRight());join->setOperand(1,left);
+      auto key=join->getAttr("leftHash");join->setAttr("leftHash",join->getAttr("rightHash"));join->setAttr("rightHash",key);
+      join->setAttr("csr_small_dimension_build",mlir::UnitAttr::get(function.getContext()));
+   });
 }
 #include "CSRPartialAggregate.inc"
 #include "CSRStream.inc"

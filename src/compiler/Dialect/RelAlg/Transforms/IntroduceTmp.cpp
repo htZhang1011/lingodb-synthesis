@@ -27,6 +27,26 @@ class IntroduceTmp : public mlir::PassWrapper<IntroduceTmp, mlir::OperationPass<
       relalg::AvailabilityCache availabilityCache;
       getOperation().walk([&](Operator op) {
          if (!op->getParentOfType<Operator>() && !op->use_empty() && !op->hasOneUse()) {
+            mlir::Attribute keyedSource;bool sharedKeyed=true;
+            for(auto& use:op->getUses()){
+               auto* user=use.getOwner();auto id=user->getAttr("keyed_source_id");
+               auto side=user->getAttrOfType<mlir::IntegerAttr>("keyed_build_side");
+               bool buildUse=side&&use.getOperandNumber()==unsigned(side.getInt());
+               if(auto nested=mlir::dyn_cast<relalg::NestedOp>(user);nested&&nested->hasAttr("csr_window")){
+                  nested.getNestedFn().walk([&](mlir::Operation* inner){
+                     auto innerId=inner->getAttr("keyed_source_id");
+                     auto innerSide=inner->getAttrOfType<mlir::IntegerAttr>("keyed_build_side");
+                     if(!innerId||!innerSide)return;
+                     auto arg=mlir::dyn_cast<mlir::BlockArgument>(inner->getOperand(innerSide.getInt()));
+                     if(arg&&arg.getOwner()==&nested.getNestedFn().front()&&arg.getArgNumber()==use.getOperandNumber()){
+                        if(id&&id!=innerId){buildUse=false;return;}id=innerId;buildUse=true;
+                     }
+                  });
+               }
+               if(!id||!buildUse||(keyedSource&&keyedSource!=id)){sharedKeyed=false;break;}
+               keyedSource=id;
+            }
+            if(sharedKeyed&&keyedSource)return; // one shared state build, no duplicate stream consumers after lowering
             mlir::OpBuilder builder(&getContext());
             builder.setInsertionPointAfter(op.getOperation());
             relalg::ColumnSet usedAttributes;

@@ -120,6 +120,7 @@ class DataPropertiesPass : public mlir::PassWrapper<DataPropertiesPass, mlir::Op
                if(!llvm::is_contained(uniqueKeys,key))uniqueKeys.push_back(key);
             }
             for (auto scan : scans) {
+               scan->setAttr("verified_row_count", b.getI64IntegerAttr(storage->getNumRows()));
                if(!rowLocators.empty())scan->setAttr("verified_row_locators",b.getArrayAttr(rowLocators));
                scan->setAttr("verified_domains", b.getDictionaryAttr(domains));
                scan->setAttr("verified_unique_keys", b.getArrayAttr(uniqueKeys));

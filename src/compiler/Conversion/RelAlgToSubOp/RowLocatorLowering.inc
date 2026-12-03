@@ -1,9 +1,9 @@
-static mlir::LogicalResult lowerRowLocatorJoin(relalg::InnerJoinOp op,
-      mlir::Value left,mlir::Value right,mlir::ConversionPatternRewriter& rewriter) {
+static mlir::Value translateRowLocatorJoin(relalg::InnerJoinOp op,
+      mlir::Value left,mlir::Value right,KeyedAccessBindings& keyedBindings,mlir::ConversionPatternRewriter& rewriter,mlir::Operation* buildAnchor=nullptr) {
    auto targetKey=op->getAttrOfType<tuples::ColumnRefAttr>("row_locator_key");
    auto spec=op->getAttrOfType<mlir::DictionaryAttr>("row_locator");
    auto targetTable=op->getAttrOfType<mlir::StringAttr>("row_locator_table");
-   if(!targetKey || !spec || !targetTable)return failure();
+   if(!targetKey || !spec || !targetTable)return {};
    subop::ScanOp source;mlir::Value probe;tuples::ColumnRefAttr probeKey;
    for(unsigned side=0;side<2;++side) {
       auto scan=(side==0?left:right).getDefiningOp<subop::ScanOp>();if(!scan)continue;
@@ -14,10 +14,10 @@ static mlir::LogicalResult lowerRowLocatorJoin(relalg::InnerJoinOp op,
       probeKey=mlir::cast<tuples::ColumnRefAttr>(op->getAttrOfType<mlir::ArrayAttr>(side==0?"rightHash":"leftHash")[0]);
       break;
    }
-   if(!source)return failure(); // A later rewrite changed the selected shape.
-   auto external=source.getState().getDefiningOp<subop::GetExternalOp>();if(!external)return failure();
+   if(!source)return {}; // A later rewrite changed the selected shape.
+   auto external=source.getState().getDefiningOp<subop::GetExternalOp>();if(!external)return {};
    auto prop=lingodb::utility::deserializeFromHexString<lingodb::runtime::ExternalDatasourceProperty>(external.getDescr().str());
-   if(!prop.filterDescriptions.empty() || prop.tableName!=targetTable.str())return failure();
+   if(!prop.filterDescriptions.empty() || prop.tableName!=targetTable.str())return {};
    auto loc=op.getLoc();auto* ctx=op.getContext();
    nlohmann::json certificate={{"kind","identity"},{"key",mlir::cast<mlir::StringAttr>(spec.get("key")).str()},
       {"base",mlir::cast<mlir::IntegerAttr>(spec.get("base")).getInt()},
@@ -34,10 +34,17 @@ static mlir::LogicalResult lowerRowLocatorJoin(relalg::InnerJoinOp op,
    auto& mm=ctx->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
    for(auto [member,col]:columns) {
       auto it=std::find_if(oldMapping.begin(),oldMapping.end(),[&](const auto& m){return m.memberName==mm.getName(member);});
-      if(it==oldMapping.end())return failure();
+      if(it==oldMapping.end())return {};
       prop.mapping.push_back(*it);
    }
-   auto handle=rewriter.create<subop::GetExternalOp>(loc,type,lingodb::utility::serializeToHexString(prop));
+   mlir::Value handle;
+   {
+      mlir::OpBuilder::InsertionGuard guard(rewriter);
+      if(buildAnchor)rewriter.setInsertionPoint(buildAnchor);
+      handle=rewriter.create<subop::GetExternalOp>(loc,type,lingodb::utility::serializeToHexString(prop));
+   }
+   auto binding=std::make_shared<KeyedReadBinding>(KeyedReadBinding{handle,rewriter.getArrayAttr(probeKey),columns});
+   for(auto [member,col]:columns)keyedBindings.columns[&col.getColumn()]=binding;
    auto rowType=subop::TableEntryRefType::get(ctx,type.getMembers());
    auto listType=subop::ListType::get(ctx,rowType);
    auto [listDef,listRef]=createColumn(listType,"row_locator","matches");
@@ -55,7 +62,12 @@ static mlir::LogicalResult lowerRowLocatorJoin(relalg::InnerJoinOp op,
       auto filtered=translateSelection(combined,op.getPredicate(),rewriter,loc);
       rewriter.create<tuples::ReturnOp>(loc,filtered);
    }
-   rewriter.replaceOp(op,nested.getResult());
    llvm::errs()<<"ROW_LOCATOR_LOWERED table="<<targetTable.str()<<"\n";
-   return success();
+   return nested.getResult();
+}
+static mlir::LogicalResult lowerRowLocatorJoin(relalg::InnerJoinOp op,
+      mlir::Value left,mlir::Value right,KeyedAccessBindings& keyedBindings,mlir::ConversionPatternRewriter& rewriter) {
+   auto stream=translateRowLocatorJoin(op,left,right,keyedBindings,rewriter);
+   if(!stream)return failure();
+   rewriter.replaceOp(op,stream);return success();
 }

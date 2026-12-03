@@ -44,6 +44,7 @@ class SplitTableScan : public mlir::RewritePattern {
 
          auto [refDef, refRef] = createColumn(subop::TableEntryRefType::get(getContext(), members), "scan", "ref");
          mlir::Value scanRefsOp = rewriter.create<subop::ScanRefsOp>(op->getLoc(), scanOp.getState(), refDef);
+         if(scanOp->hasAttr("sequential"))scanRefsOp.getDefiningOp()->setAttr("sequential",rewriter.getUnitAttr());
          rewriter.replaceOpWithNewOp<subop::GatherOp>(op, scanRefsOp, refRef, scanOp.getMapping());
          return mlir::success();
       } else if (mlir::isa<subop::LocalTableType>(scanOp.getState().getType())) {

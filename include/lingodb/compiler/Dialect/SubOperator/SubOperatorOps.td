@@ -289,6 +289,12 @@ def ExternalHashIndex : SubOperator_Type<"ExternalHashIndex", "externalhashindex
        StateMembersAttr getMembers();
     }];
 }
+// Query-shared immutable-after-build unique integer lookup. Empty payload = mask.
+def DenseKeyed : SubOperator_Type<"DenseKeyed", "dense_keyed", [State,LookupAbleState]> {
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers,"int64_t":$capacity);
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `,` $capacity `>`";
+    let extraClassDeclaration = [{ StateMembersAttr getMembers(); }];
+}
 // Existing table snapshot with certified key -> physical row arithmetic.
 def RowLocator : SubOperator_Type<"RowLocator", "row_locator", [State,LookupAbleState]> {
     let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers);

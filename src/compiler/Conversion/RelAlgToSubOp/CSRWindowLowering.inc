@@ -1,6 +1,6 @@
 // A full-partition Window with a declared CSR domain. No global candidate
 // materialization, hash partitioning, or aggregate-state merge across workers.
-static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange inputs,relalg::ColumnSet required,mlir::ConversionPatternRewriter& rewriter) {
+static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange inputs,relalg::ColumnSet required,KeyedAccessBindings& keyedBindings,mlir::ConversionPatternRewriter& rewriter) {
    auto loc=op.getLoc();auto* ctx=rewriter.getContext();auto left=inputs[0],right=inputs[1];
    relalg::WindowOp win;for(auto& node:op.getNestedFn().front())if(auto w=mlir::dyn_cast<relalg::WindowOp>(node))win=w;
    if(!win)return op.emitError("CSR Window semantic body is missing");
@@ -58,7 +58,16 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
       std::function<mlir::Value(mlir::Value)> translate=[&](mlir::Value value)->mlir::Value {
          if(auto arg=mlir::dyn_cast<mlir::BlockArgument>(value))return arg.getArgNumber()==1 ? gathered : inputs[arg.getArgNumber()];
          auto* operation=value.getDefiningOp();
-         if(auto semi=mlir::dyn_cast<relalg::SemiJoinOp>(operation))return translate(semi.getLeft());
+         if(auto semi=mlir::dyn_cast<relalg::SemiJoinOp>(operation)){
+            if(semi->hasAttr("aggregate_filter_demand"))return translate(semi.getLeft());
+            auto arg=mlir::dyn_cast<mlir::BlockArgument>(semi.getRight());
+            if(!semi->hasAttr("keyed_access")||!arg||arg.getArgNumber()<2)return {};
+            auto local=translate(semi.getLeft());if(!local)return {};
+            auto result=translateKeyedJoin(semi,local,inputs[arg.getArgNumber()],
+               semi->getAttrOfType<mlir::ArrayAttr>("leftHash"),semi->getAttrOfType<mlir::ArrayAttr>("rightHash"),
+               semi.getUsedColumns(),keyedBindings,rewriter,loc,true,nested);
+            return translateSelection(result,semi.getPredicate(),rewriter,loc);
+         }
          if(auto sel=mlir::dyn_cast<relalg::SelectionOp>(operation))return translateSelection(translate(sel.getRel()),sel.getPredicate(),rewriter,loc);
          if(auto m=mlir::dyn_cast<relalg::MapOp>(operation)) {
             auto input=translate(m.getRel());subop::MapCreationHelper helper(ctx);
@@ -73,6 +82,20 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
             if(!arg||arg.getArgNumber()<2)return {};
             auto local=translate(l);if(!local)return {};
             auto cols=relalg::ColumnSet::fromArrayAttr(mlir::cast<mlir::ArrayAttr>(op->getAttrOfType<mlir::ArrayAttr>("csr_input_columns")[arg.getArgNumber()]));
+            if(join->hasAttr("row_locator")){
+               auto dim=inputs[arg.getArgNumber()];
+               bool dimLeft=join.getLeft()==r;
+               auto result=translateRowLocatorJoin(join,dimLeft?dim:local,dimLeft?local:dim,keyedBindings,rewriter,nested);
+               if(result)return result;
+            }
+            if(join->hasAttr("keyed_access")){
+               // Window expressions and intervening maps can need dimension
+               // fields that are absent from the final output.
+               auto needed=required;needed.insert(cols);needed.insert(join.getUsedColumns());
+               auto result=translateKeyedJoin(join,local,inputs[arg.getArgNumber()],lk,rk,needed,
+                  keyedBindings,rewriter,loc,false,nested);
+               return translateSelection(result,join.getPredicate(),rewriter,loc);
+            }
             auto result=translateHJ(local,inputs[arg.getArgNumber()],join->getAttrOfType<mlir::ArrayAttr>("nullsEqual"),lk,rk,cols,rewriter,loc,[&](mlir::Value joined,auto& b){return translateSelection(joined,join.getPredicate(),b,loc);});
             // translateHJ's mature lookup/gather implementation is reused. Its
             // dimension build is independent of the current partition.

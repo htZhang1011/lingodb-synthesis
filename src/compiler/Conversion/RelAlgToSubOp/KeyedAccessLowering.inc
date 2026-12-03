@@ -1,0 +1,103 @@
+// Shared lowering for normal joins and dimension accesses inside CSR regions.
+struct KeyedReadBinding {
+   mlir::Value state;
+   mlir::ArrayAttr probeKeys;
+   DefMappingCollector columns;
+};
+struct KeyedAccessBindings {
+   std::map<const tuples::Column*,std::shared_ptr<KeyedReadBinding>> columns;
+   std::map<std::pair<mlir::Operation*,int64_t>,std::shared_ptr<KeyedReadBinding>> builds;
+};
+static mlir::Value emitKeyedRead(mlir::Value stream,mlir::Value state,mlir::ArrayAttr keys,
+      const DefMappingCollector& columns,mlir::ConversionPatternRewriter& b,mlir::Location loc) {
+   auto* ctx=b.getContext();mlir::Type refType;
+   if(auto locator=mlir::dyn_cast<subop::RowLocatorType>(state.getType()))
+      refType=subop::TableEntryRefType::get(ctx,locator.getMembers());
+   else refType=subop::LookupEntryRefType::get(ctx,mlir::cast<subop::LookupAbleState>(state.getType()));
+   auto listType=subop::ListType::get(ctx,mlir::cast<subop::StateEntryReference>(refType));
+   auto [listDef,listRef]=createColumn(listType,"keyed","matches");
+   auto [rowDef,rowRef]=createColumn(refType,"keyed","row");
+   auto lookup=b.create<subop::LookupOp>(loc,tuples::TupleStreamType::get(ctx),stream,state,keys,listDef);
+   auto nested=b.create<subop::NestedMapOp>(loc,tuples::TupleStreamType::get(ctx),lookup,b.getArrayAttr(listRef));
+   nested->setAttr("keyed_read",b.getUnitAttr());
+   auto* body=new mlir::Block;auto tuple=body->addArgument(tuples::TupleType::get(ctx),loc);
+   auto list=body->addArgument(listType,loc);nested.getRegion().push_back(body);
+   {
+      mlir::OpBuilder::InsertionGuard guard(b);b.setInsertionPointToStart(body);
+      mlir::Value rows=b.create<subop::ScanListOp>(loc,list,rowDef);
+      if(!columns.empty())rows=b.create<subop::GatherOp>(loc,rows,rowRef,createColumnDefMemberMappingAttr(ctx,columns));
+      rows=b.create<subop::CombineTupleOp>(loc,rows,tuple);
+      b.create<tuples::ReturnOp>(loc,rows);
+   }
+   return nested.getResult();
+}
+static mlir::Value translateKeyedJoin(mlir::Operation* plan,mlir::Value probe,mlir::Value source,
+      mlir::ArrayAttr probeKeys,mlir::ArrayAttr buildKeys,relalg::ColumnSet needed,
+      KeyedAccessBindings& bindings,mlir::ConversionPatternRewriter& b,mlir::Location loc,
+      bool membership=false,mlir::Operation* buildAnchor=nullptr) {
+   auto cap=plan->getAttrOfType<mlir::IntegerAttr>("keyed_capacity");
+   auto id=plan->getAttrOfType<mlir::IntegerAttr>("keyed_source_id");
+   if(!cap||!id)return {};
+   auto cacheKey=referencePlanKey(plan,id.getInt());
+   auto found=bindings.builds.find(cacheKey);
+   std::shared_ptr<KeyedReadBinding> access;
+   if(found!=bindings.builds.end())access=found->second;
+   else {
+      mlir::OpBuilder::InsertionGuard guard(b);
+      if(buildAnchor)b.setInsertionPoint(buildAnchor);
+      auto payload=relalg::ColumnSet::fromArrayAttr(plan->getAttrOfType<mlir::ArrayAttr>("keyed_build_columns"));
+      payload.remove(relalg::ColumnSet::fromArrayAttr(buildKeys));
+      MaterializationHelper kh(buildKeys,b.getContext()),vh(payload,b.getContext());
+      auto type=subop::DenseKeyedType::get(b.getContext(),kh.createStateMembersAttr(),vh.createStateMembersAttr(),cap.getInt());
+      mlir::Value state=b.create<subop::GenericCreateOp>(loc,type);
+      state.getDefiningOp()->setAttr("keyed_source_id",id);
+      auto insert=b.create<subop::InsertOp>(loc,source,state,kh.createColumnstateMapping(vh.getRawRefMapping()));
+      insert->setAttr("keyed_unique_build",b.getUnitAttr());
+      access=std::make_shared<KeyedReadBinding>(KeyedReadBinding{state,probeKeys,vh.getRawDefMapping()});
+      bindings.builds.emplace(cacheKey,access);
+   }
+   DefMappingCollector mapping;
+   for(auto [member,col]:access->columns)if(needed.contains(&col.getColumn()))mapping.push_back({member,col});
+   auto result=emitKeyedRead(probe,access->state,probeKeys,mapping,b,loc);
+   if(!membership) {
+      auto build=mlir::cast<tuples::ColumnRefAttr>(buildKeys[0]);
+      if(needed.contains(&build.getColumn())){
+         auto& cm=b.getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+         auto alias=cm.createDef(&build.getColumn(),b.getArrayAttr(probeKeys[0]));
+         result=b.create<subop::RenamingOp>(loc,result,b.getArrayAttr(alias));
+      }
+      auto bound=std::make_shared<KeyedReadBinding>(KeyedReadBinding{access->state,probeKeys,access->columns});
+      for(auto [member,col]:mapping)bindings.columns[&col.getColumn()]=bound;
+   }
+   return result;
+}
+struct DeferredKeyedRead {
+   std::shared_ptr<KeyedReadBinding> source;
+   DefMappingCollector columns;
+};
+static std::vector<DeferredKeyedRead> planDeferredKeyedReads(mlir::Operation* op,
+      relalg::ColumnSet& materialized,KeyedAccessBindings& bindings) {
+   std::vector<DeferredKeyedRead> result;
+   auto late=op->getAttrOfType<mlir::ArrayAttr>("keyed_late_columns");
+   auto input=op->getAttrOfType<mlir::ArrayAttr>("keyed_input_columns");
+   if(!late||!input)return result;
+   auto available=relalg::ColumnSet::fromArrayAttr(input);
+   for(auto attr:late) {
+      auto col=mlir::cast<tuples::ColumnRefAttr>(attr);if(!materialized.contains(&col.getColumn()))continue;
+      auto it=bindings.columns.find(&col.getColumn());if(it==bindings.columns.end())continue;
+      auto binding=it->second;
+      if(!relalg::ColumnSet::fromArrayAttr(binding->probeKeys).isSubsetOf(available))continue;
+      auto at=std::find_if(result.begin(),result.end(),[&](auto& r){return r.source==binding;});
+      if(at==result.end()){result.push_back({binding,{}});at=std::prev(result.end());}
+      for(auto pair:binding->columns)if(&pair.second.getColumn()==&col.getColumn())at->columns.push_back(pair);
+      materialized.remove(relalg::ColumnSet::from(col));
+      materialized.insert(relalg::ColumnSet::fromArrayAttr(binding->probeKeys));
+   }
+   if(!result.empty())llvm::errs()<<"KEYED_LATE_GATHER after="<<op->getName()<<" sources="<<result.size()<<"\n";
+   return result;
+}
+static mlir::Value finishDeferredKeyedReads(mlir::Value stream,
+      const std::vector<DeferredKeyedRead>& reads,mlir::ConversionPatternRewriter& b,mlir::Location loc) {
+   for(auto& read:reads)stream=emitKeyedRead(stream,read.source->state,read.source->probeKeys,read.columns,b,loc);
+   return stream;
+}

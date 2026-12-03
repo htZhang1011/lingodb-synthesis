@@ -45,6 +45,7 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createEliminateNullableTypesPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeImplementationsPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createLateDimensionPass());
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createKeyedAccessPlanningPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createForceCSRGroupJoinPass());
    if (catalog) {
       pm.addNestedPass<mlir::func::FuncOp>(relalg::createDetachMetaDataPass());
@@ -56,6 +57,7 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
 }
 void relalg::registerQueryOptimizationPasses() {
    ::mlir::registerPass([](){return relalg::createPlanReferenceAccessPass();});
+   ::mlir::registerPass([](){return relalg::createKeyedAccessPlanningPass();});
    ::mlir::registerPass([](){return relalg::createAggregateFilterPass();});
    ::mlir::registerPass([](){return relalg::createWindowPredicatesPass();});
    ::mlir::registerPass([](){return relalg::createForceCSRGroupJoinPass();});

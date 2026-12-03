@@ -146,7 +146,9 @@ class BaseTableLowering : public OpConversionPattern<relalg::BaseTableOp> {
       bool hasFilters = !externalDatasourceProperty.filterDescriptions.empty();
       auto tableRefType = subop::TableType::get(rewriter.getContext(), createStateMembersAttr(rewriter.getContext(), members), hasFilters);
       mlir::Value tableRef = rewriter.create<subop::GetExternalOp>(baseTableOp->getLoc(), tableRefType, rewriter.getStringAttr(scanDescription));
-      rewriter.replaceOpWithNewOp<subop::ScanOp>(baseTableOp, tableRef, createColumnDefMemberMappingAttr(rewriter.getContext(), defMapping));
+      bool serial=baseTableOp->hasAttr("keyed_access_serial");
+      auto scan=rewriter.replaceOpWithNewOp<subop::ScanOp>(baseTableOp, tableRef, createColumnDefMemberMappingAttr(rewriter.getContext(), defMapping));
+      if(serial)scan->setAttr("sequential",rewriter.getUnitAttr());
       return success();
    }
 };
@@ -1138,6 +1140,8 @@ static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayA
    }
    return nestedMapOp.getRes();
 }
+#include "KeyedAccessLowering.inc"
+
 static mlir::Value translateINLJ(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* op, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn) {
    auto& memberManager = rewriter.getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
    auto loc = op->getLoc();
@@ -1335,14 +1339,25 @@ class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> 
 class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
    const RequiredColumnsMap& requiredColumns;
    ReferenceBindings& referenceBindings;
+   KeyedAccessBindings& keyedBindings;
 
    public:
-   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, ReferenceBindings& bindings)
-      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns), referenceBindings(bindings) {}
+   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, ReferenceBindings& bindings, KeyedAccessBindings& keyed)
+      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns), referenceBindings(bindings), keyedBindings(keyed) {}
 
    LogicalResult matchAndRewrite(relalg::InnerJoinOp innerJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       if(innerJoinOp->hasAttr("row_locator") &&
-         succeeded(lowerRowLocatorJoin(innerJoinOp,adaptor.getLeft(),adaptor.getRight(),rewriter))) return success();
+         succeeded(lowerRowLocatorJoin(innerJoinOp,adaptor.getLeft(),adaptor.getRight(),keyedBindings,rewriter))) return success();
+      if(innerJoinOp->hasAttr("keyed_access")){
+         unsigned side=innerJoinOp->getAttrOfType<mlir::IntegerAttr>("keyed_build_side").getInt();
+         auto needed=requiredColumns.lookup(innerJoinOp);needed.insert(innerJoinOp.getUsedColumns());
+         auto stream=translateKeyedJoin(innerJoinOp,side?adaptor.getLeft():adaptor.getRight(),side?adaptor.getRight():adaptor.getLeft(),
+            innerJoinOp->getAttrOfType<mlir::ArrayAttr>(side?"leftHash":"rightHash"),
+            innerJoinOp->getAttrOfType<mlir::ArrayAttr>(side?"rightHash":"leftHash"),needed,keyedBindings,rewriter,innerJoinOp.getLoc());
+         if(!stream)return failure();
+         rewriter.replaceOp(innerJoinOp,translateSelection(stream,innerJoinOp.getPredicate(),rewriter,innerJoinOp.getLoc()));
+         return success();
+      }
       if (auto id = innerJoinOp->getAttrOfType<mlir::IntegerAttr>("reference_rejoin")) {
          auto it = referenceBindings.find(referencePlanKey(innerJoinOp, id.getInt()));
          if (it == referenceBindings.end()) return innerJoinOp.emitError("reference source was not lowered");
@@ -1385,13 +1400,21 @@ class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
 };
 class SemiJoinLowering : public OpConversionPattern<relalg::SemiJoinOp> {
    const RequiredColumnsMap& requiredColumns;
+   KeyedAccessBindings& keyedBindings;
 
    public:
-   SemiJoinLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::SemiJoinOp>(typeConverter, context), requiredColumns(requiredColumns) {}
+   SemiJoinLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, KeyedAccessBindings& keyed)
+      : OpConversionPattern<relalg::SemiJoinOp>(typeConverter, context), requiredColumns(requiredColumns), keyedBindings(keyed) {}
 
    LogicalResult matchAndRewrite(relalg::SemiJoinOp semiJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto loc = semiJoinOp->getLoc();
+      if(semiJoinOp->hasAttr("keyed_access")){
+         auto stream=translateKeyedJoin(semiJoinOp,adaptor.getLeft(),adaptor.getRight(),
+            semiJoinOp->getAttrOfType<mlir::ArrayAttr>("leftHash"),semiJoinOp->getAttrOfType<mlir::ArrayAttr>("rightHash"),
+            semiJoinOp.getUsedColumns(),keyedBindings,rewriter,loc,true);
+         if(!stream)return failure();
+         rewriter.replaceOp(semiJoinOp,translateSelection(stream,semiJoinOp.getPredicate(),rewriter,loc));return success();
+      }
       bool reverse = semiJoinOp->hasAttr("reverseSides");
       bool useHash = semiJoinOp->hasAttr("useHashJoin");
       bool useIndexNestedLoop = semiJoinOp->hasAttr("useIndexNestedLoop");
@@ -1713,37 +1736,42 @@ static mlir::Value createSortedView(ConversionPatternRewriter& rewriter, mlir::V
 }
 class SortLowering : public OpConversionPattern<relalg::SortOp> {
    const RequiredColumnsMap& requiredColumnsMap;
+   KeyedAccessBindings& keyedBindings;
 
    public:
-   SortLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::SortOp>(typeConverter, context), requiredColumnsMap(requiredColumns) {}
+   SortLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, KeyedAccessBindings& keyed)
+      : OpConversionPattern<relalg::SortOp>(typeConverter, context), requiredColumnsMap(requiredColumns), keyedBindings(keyed) {}
 
    LogicalResult matchAndRewrite(relalg::SortOp sortOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto loc = sortOp->getLoc();
       relalg::ColumnSet requiredColumns = requiredColumnsMap.lookup(sortOp);
       requiredColumns.insert(sortOp.getUsedColumns());
+      auto deferred=planDeferredKeyedReads(sortOp,requiredColumns,keyedBindings);
       MaterializationHelper helper(requiredColumns, rewriter.getContext());
       auto vectorType = subop::BufferType::get(rewriter.getContext(), helper.createStateMembersAttr());
       mlir::Value vector = rewriter.create<subop::GenericCreateOp>(sortOp->getLoc(), vectorType);
       rewriter.create<subop::MaterializeOp>(sortOp->getLoc(), adaptor.getRel(), vector, helper.createColumnstateMapping());
       auto sortedView = createSortedView(rewriter, vector, sortOp.getSortspecs(), loc, helper);
-      auto scanOp = rewriter.replaceOpWithNewOp<subop::ScanOp>(sortOp, sortedView, helper.createStateColumnMapping());
+      auto scanOp = rewriter.create<subop::ScanOp>(loc, sortedView, helper.createStateColumnMapping());
       scanOp->setAttr("sequential", rewriter.getUnitAttr());
+      rewriter.replaceOp(sortOp,finishDeferredKeyedReads(scanOp,deferred,rewriter,loc));
       return success();
    }
 };
 
 class TopKLowering : public OpConversionPattern<relalg::TopKOp> {
    const RequiredColumnsMap& requiredColumnsMap;
+   KeyedAccessBindings& keyedBindings;
 
    public:
-   TopKLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::TopKOp>(typeConverter, context), requiredColumnsMap(requiredColumns) {}
+   TopKLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, KeyedAccessBindings& keyed)
+      : OpConversionPattern<relalg::TopKOp>(typeConverter, context), requiredColumnsMap(requiredColumns), keyedBindings(keyed) {}
 
    LogicalResult matchAndRewrite(relalg::TopKOp topk, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       auto loc = topk->getLoc();
       relalg::ColumnSet requiredColumns = requiredColumnsMap.lookup(topk);
       requiredColumns.insert(topk.getUsedColumns());
+      auto deferred=planDeferredKeyedReads(topk,requiredColumns,keyedBindings);
       MaterializationHelper helper(requiredColumns, rewriter.getContext());
 
       auto* block = new Block;
@@ -1780,8 +1808,9 @@ class TopKLowering : public OpConversionPattern<relalg::TopKOp> {
       auto createHeapOp = rewriter.create<subop::CreateHeapOp>(loc, heapType, rewriter.getArrayAttr(sortByMembers));
       createHeapOp.getRegion().getBlocks().push_back(block);
       rewriter.create<subop::MaterializeOp>(loc, adaptor.getRel(), createHeapOp.getRes(), helper.createColumnstateMapping());
-      auto scanOp = rewriter.replaceOpWithNewOp<subop::ScanOp>(topk, createHeapOp.getRes(), helper.createStateColumnMapping());
+      auto scanOp = rewriter.create<subop::ScanOp>(loc, createHeapOp.getRes(), helper.createStateColumnMapping());
       scanOp->setAttr("sequential", rewriter.getUnitAttr());
+      rewriter.replaceOp(topk,finishDeferredKeyedReads(scanOp,deferred,rewriter,loc));
       return success();
    }
 };
@@ -3022,12 +3051,13 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
 
 class NestedLowering : public OpConversionPattern<relalg::NestedOp> {
    const RequiredColumnsMap& requiredColumns;
+   KeyedAccessBindings& keyedBindings;
    public:
-   NestedLowering(MLIRContext* context, const RequiredColumnsMap& required)
-      : OpConversionPattern<relalg::NestedOp>(context), requiredColumns(required) {}
+   NestedLowering(MLIRContext* context, const RequiredColumnsMap& required, KeyedAccessBindings& keyed)
+      : OpConversionPattern<relalg::NestedOp>(context), requiredColumns(required), keyedBindings(keyed) {}
 
    LogicalResult matchAndRewrite(relalg::NestedOp nestedOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
-      if(nestedOp->hasAttr("csr_window")) return lowerCSRWindow(nestedOp,adaptor.getInputs(),requiredColumns.lookup(nestedOp),rewriter);
+      if(nestedOp->hasAttr("csr_window")) return lowerCSRWindow(nestedOp,adaptor.getInputs(),requiredColumns.lookup(nestedOp),keyedBindings,rewriter);
       if(nestedOp->hasAttr("csr_partial")) return lowerCSRPartial(nestedOp,adaptor.getInputs()[0],adaptor.getInputs()[1],rewriter);
       auto* b = &nestedOp.getNestedFn().front();
       auto* terminator = b->getTerminator();
@@ -3155,12 +3185,13 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    auto* ctxt = &getContext();
 
    ReferenceBindings referenceBindings;
+   KeyedAccessBindings keyedBindings;
    RewritePatternSet patterns(&getContext());
 
    patterns.insert<BaseTableLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<SelectionLowering>(typeConverter, ctxt);
    patterns.insert<MapLowering>(typeConverter, ctxt);
-   patterns.insert<SortLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<SortLowering>(typeConverter, ctxt, requiredColumns, keyedBindings);
    patterns.insert<MaterializeLowering>(typeConverter, ctxt);
    patterns.insert<RenamingLowering>(typeConverter, ctxt);
    patterns.insert<ProjectionAllLowering>(typeConverter, ctxt);
@@ -3169,21 +3200,21 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    patterns.insert<ConstRelationLowering>(typeConverter, ctxt);
    patterns.insert<MarkJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<CrossProductLowering>(typeConverter, ctxt, requiredColumns);
-   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns, referenceBindings);
+   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns, referenceBindings, keyedBindings);
    patterns.insert<AggregationLowering>(typeConverter, ctxt);
    patterns.insert<WindowLowering>(typeConverter, ctxt, requiredColumns);
-   patterns.insert<SemiJoinLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<SemiJoinLowering>(typeConverter, ctxt, requiredColumns, keyedBindings);
    patterns.insert<AntiSemiJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<OuterJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<FullOuterJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<SingleJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<LimitLowering>(typeConverter, ctxt, requiredColumns);
-   patterns.insert<TopKLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<TopKLowering>(typeConverter, ctxt, requiredColumns, keyedBindings);
    patterns.insert<UnionAllLowering>(typeConverter, ctxt);
    patterns.insert<UnionDistinctLowering>(typeConverter, ctxt);
    patterns.insert<CountingSetOperationLowering>(ctxt);
    patterns.insert<GroupJoinLowering>(ctxt);
-   patterns.insert<NestedLowering>(ctxt, requiredColumns);
+   patterns.insert<NestedLowering>(ctxt, requiredColumns, keyedBindings);
    patterns.insert<TrackTuplesLowering>(ctxt);
    patterns.insert<QueryOpLowering>(ctxt);
    patterns.insert<QueryReturnOpLowering>(ctxt);

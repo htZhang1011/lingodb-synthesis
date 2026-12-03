@@ -25,12 +25,21 @@ static unsigned forceCSRWindow(mlir::func::FuncOp f,const nlohmann::json& spec,c
          auto* op=value.getDefiningOp();if(!op||!value.hasOneUse())return false;
          if(auto scan=mlir::dyn_cast<relalg::BaseTableOp>(op)){if(scan.getTableIdentifier()!=table)return false;base=scan;return true;}
          if(auto semi=mlir::dyn_cast<relalg::SemiJoinOp>(op)) {
+            if(semi->hasAttr("keyed_access")){
+               if(!collect(semi.getLeft()))return false;
+               dimensions.push_back(semi.getRight());path.push_back(op);return true;
+            }
             if(demand||!semi->hasAttr("aggregate_filter_demand")||!collect(semi.getLeft()))return false;
             demand=semi;path.push_back(op);return true;
          }
          if(auto join=mlir::dyn_cast<relalg::InnerJoinOp>(op)) {
-            if(!join->hasAttr("useHashJoin")||!join->hasAttr("nullsEqual"))return false;
+            if((!join->hasAttr("useHashJoin")&&!join->hasAttr("keyed_access"))||!join->hasAttr("nullsEqual"))return false;
             unsigned side=countBase(join.getLeft())?0:1;
+            // A partition-local stream may only probe the external dimension.
+            // If the access plan chose the CSR rows as the build side, keep
+            // the ordinary relational path instead of reversing its meaning.
+            if(auto build=join->getAttrOfType<mlir::IntegerAttr>("keyed_build_side");
+               build&&unsigned(build.getInt())!=1-side)return false;
             if(!collect(join->getOperand(side)))return false;
             dimensions.push_back(join->getOperand(1-side));path.push_back(op);return true;
          }

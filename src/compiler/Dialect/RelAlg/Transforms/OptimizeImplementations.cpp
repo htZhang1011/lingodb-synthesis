@@ -670,7 +670,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
       for (auto* op : toErase) {
          op->erase();
       }
-      selectRowLocators(getOperation());
+      if(const char* flag=std::getenv("LINGODB_KEYED_ACCESS");flag&&llvm::StringRef(flag)=="0")selectRowLocators(getOperation());
       toErase.clear();
       getOperation().walk([&](relalg::InnerJoinOp op) {
          auto usedColumns = op.getUsedColumns();
@@ -855,7 +855,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
       for (auto* op : toErase) {
          op->erase();
       }
-      selectRowLocators(getOperation());
+      if(const char* flag=std::getenv("LINGODB_KEYED_ACCESS");flag&&llvm::StringRef(flag)=="0")selectRowLocators(getOperation());
    }
 };
 } // end anonymous namespace

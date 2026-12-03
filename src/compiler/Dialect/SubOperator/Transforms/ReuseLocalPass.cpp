@@ -11,6 +11,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <unordered_set>
+#include <cstdlib>
 
 namespace {
 using namespace lingodb::compiler::dialect;
@@ -353,13 +354,25 @@ class ReuseHashtable : public mlir::RewritePattern {
       return mlir::failure();
    }
 };
+#include "ReferenceSnapshotForwarding.inc"
+
 class ReuseLocalPass : public mlir::PassWrapper<ReuseLocalPass, mlir::OperationPass<mlir::ModuleOp>> {
    public:
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ReuseLocalPass)
    virtual llvm::StringRef getArgument() const override { return "subop-reuse-local"; }
 
    void runOnOperation() override {
-      auto columnUsageAnalysis = getAnalysis<subop::ColumnUsageAnalysis>();
+      const char* fusion = std::getenv("LINGODB_REFERENCE_FUSION");
+      if (!fusion || llvm::StringRef(fusion) != "0") {
+         mlir::RewritePatternSet forwarding(&getContext());
+         forwarding.insert<ForwardReferenceSnapshot>(&getContext());
+         if (lingodb::compiler::applyPatternsGreedily(getOperation().getRegion(), std::move(forwarding)).failed()) {
+            signalPassFailure();
+            return;
+         }
+      }
+      // Forwarding changed both SSA and attribute-based column uses.
+      subop::ColumnUsageAnalysis columnUsageAnalysis(getOperation());
 
       mlir::RewritePatternSet patterns(&getContext());
       patterns.insert<AvoidUnnecessaryMaterialization>(&getContext());

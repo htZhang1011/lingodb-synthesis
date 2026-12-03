@@ -9,10 +9,13 @@
 namespace lingodb::runtime {
 class ExecutionContext;
 class CSRIndex;
+class RowLocator;
 class Session {
    std::shared_ptr<catalog::Catalog> catalog;
    std::unordered_map<std::string, std::shared_ptr<CSRIndex>> csrIndices;
    std::mutex csrMutex;
+   std::unordered_map<std::string, std::shared_ptr<RowLocator>> rowLocators;
+   std::mutex rowLocatorMutex;
 
    public:
    Session(std::shared_ptr<catalog::Catalog> catalog) : catalog(catalog) {}
@@ -20,6 +23,7 @@ class Session {
    static std::shared_ptr<Session> createSession(std::string dbDir, bool eagerLoading = true);
    std::shared_ptr<catalog::Catalog> getCatalog();
    std::shared_ptr<CSRIndex> getCSRIndex(const std::string& description);
+   std::shared_ptr<RowLocator> getRowLocator(const std::string& description);
    std::unique_ptr<ExecutionContext> createExecutionContext();
 };
 } //end namespace lingodb::runtime

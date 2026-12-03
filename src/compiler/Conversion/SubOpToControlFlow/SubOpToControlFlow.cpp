@@ -17,6 +17,7 @@
 #include "lingodb/compiler/runtime/ArrowTable.h"
 #include "lingodb/compiler/runtime/Buffer.h"
 #include "lingodb/compiler/runtime/CSRIndex.h"
+#include "lingodb/compiler/runtime/RowLocator.h"
 #include "lingodb/compiler/runtime/DataSourceIteration.h"
 #include "lingodb/compiler/runtime/EntryLock.h"
 #include "lingodb/compiler/runtime/ExecutionContext.h"
@@ -4231,6 +4232,7 @@ class LockLowering : public SubOpTupleStreamConsumerConversionPattern<subop::Loc
 }; // namespace
 namespace {
 #include "CSRLowering.inc"
+#include "RowLocatorLowering.inc"
 
 #include "DenseLowering.inc"
 PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
@@ -4277,6 +4279,9 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    patterns.insertPattern<HashMultiMapScatterOp>(typeConverter, ctxt);
 
    // Read-only CSR
+   patterns.insertPattern<GetRowLocatorLowering>(typeConverter, ctxt);
+   patterns.insertPattern<LookupRowLocatorLowering>(typeConverter, ctxt);
+   patterns.insertPattern<ScanRowLocatorLowering>(typeConverter, ctxt);
    patterns.insertPattern<GetExternalCSRLowering>(typeConverter, ctxt);
    patterns.insertPattern<LookupCSRLowering>(typeConverter, ctxt);
    patterns.insertPattern<ScanCSRLowering>(typeConverter, ctxt);
@@ -4390,7 +4395,7 @@ void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp ste
 void SubOpToControlFlowLoweringPass::runOnOperation() {
    auto module = getOperation();
    if (mlir::failed(verifyDenseSubOps(module))) { signalPassFailure(); return; }
-   if (mlir::failed(verifyCSRSubOps(module))) { signalPassFailure(); return; }
+   if (mlir::failed(verifyRowLocatorSubOps(module)) || mlir::failed(verifyCSRSubOps(module))) { signalPassFailure(); return; }
    getContext().getLoadedDialect<util::UtilDialect>()->getFunctionHelper().setParentModule(module);
    auto* ctxt = &getContext();
 
@@ -4457,6 +4462,7 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    typeConverter.addConversion([&](subop::ExternalHashIndexType t) -> Type {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
+   typeConverter.addConversion([&](subop::RowLocatorType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
    typeConverter.addConversion([&](subop::ExternalCSRIndexType t) -> Type {
       return util::RefType::get(mlir::IntegerType::get(ctxt,8));
    });
@@ -4464,6 +4470,7 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
       return mlir::TupleType::get(ctxt,{mlir::IndexType::get(ctxt),csrArraysType(t.getIndex())});
    });
    typeConverter.addConversion([&](subop::ListType t) -> Type {
+      if (auto ref=mlir::dyn_cast<subop::TableEntryRefType>(t.getT())) return locatorListType(ref);
       if (auto ref=mlir::dyn_cast<subop::ExternalCSREntryRefType>(t.getT())) return csrListType(ref.getIndex());
       if (auto lookupEntryRefType = mlir::dyn_cast_or_null<subop::LookupEntryRefType>(t.getT())) {
          if (mlir::isa<subop::HashMapType>(lookupEntryRefType.getState())) {

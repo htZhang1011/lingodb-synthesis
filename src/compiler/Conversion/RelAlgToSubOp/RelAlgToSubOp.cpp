@@ -35,6 +35,7 @@
 
 #include <iostream>
 #include <map>
+#include <nlohmann/json.hpp>
 
 using namespace mlir;
 
@@ -1329,6 +1330,8 @@ class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> 
    }
 };
 #include "CSRStreamLowering.inc"
+#include "RowLocatorLowering.inc"
+
 class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
    const RequiredColumnsMap& requiredColumns;
    ReferenceBindings& referenceBindings;
@@ -1338,6 +1341,8 @@ class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
       : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns), referenceBindings(bindings) {}
 
    LogicalResult matchAndRewrite(relalg::InnerJoinOp innerJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
+      if(innerJoinOp->hasAttr("row_locator") &&
+         succeeded(lowerRowLocatorJoin(innerJoinOp,adaptor.getLeft(),adaptor.getRight(),rewriter))) return success();
       if (auto id = innerJoinOp->getAttrOfType<mlir::IntegerAttr>("reference_rejoin")) {
          auto it = referenceBindings.find(referencePlanKey(innerJoinOp, id.getInt()));
          if (it == referenceBindings.end()) return innerJoinOp.emitError("reference source was not lowered");

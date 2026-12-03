@@ -97,7 +97,30 @@ class DataPropertiesPass : public mlir::PassWrapper<DataPropertiesPass, mlir::Op
                auto attr = b.getArrayAttr(attrs);
                if (!llvm::is_contained(uniqueKeys, attr)) uniqueKeys.push_back(attr);
             }
+            llvm::SmallVector<mlir::Attribute> rowLocators;
+            for(auto& locator:table.value("row_locators",nlohmann::json::array())) {
+               std::string column=locator.at("key");
+               if(locator.at("kind")!="identity") throw std::runtime_error("only identity row locator supported");
+               int64_t base=locator.value("base",int64_t(0));
+               auto count=storage->getNumRows();
+               if(base<0 || count>static_cast<uint64_t>(INT64_MAX-base)) throw std::runtime_error("invalid row locator range");
+               for(size_t row=0;row<count;) {
+                  auto [chunk,offset]=storage->getByRowId(row);
+                  auto a=chunk->data()->GetColumnByName(column);
+                  if(!a || a->null_count()!=0) throw std::runtime_error("row locator requires a non-null key");
+                  for(size_t i=offset;i<chunk->getNumRows();++i)
+                     if(propertyInteger(a,i)!=base+static_cast<int64_t>(row+i-offset))
+                        throw std::runtime_error("row locator key does not equal base + physical row: "+name+"."+column);
+                  row+=chunk->getNumRows()-offset;
+               }
+               rowLocators.push_back(b.getDictionaryAttr({
+                  b.getNamedAttr("key",b.getStringAttr(column)), b.getNamedAttr("kind",b.getStringAttr("identity")),
+                  b.getNamedAttr("base",b.getI64IntegerAttr(base)),b.getNamedAttr("rows",b.getI64IntegerAttr(count))}));
+               auto key=b.getArrayAttr({b.getStringAttr(column)});
+               if(!llvm::is_contained(uniqueKeys,key))uniqueKeys.push_back(key);
+            }
             for (auto scan : scans) {
+               if(!rowLocators.empty())scan->setAttr("verified_row_locators",b.getArrayAttr(rowLocators));
                scan->setAttr("verified_domains", b.getDictionaryAttr(domains));
                scan->setAttr("verified_unique_keys", b.getArrayAttr(uniqueKeys));
             }

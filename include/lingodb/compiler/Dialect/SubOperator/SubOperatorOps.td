@@ -289,6 +289,12 @@ def ExternalHashIndex : SubOperator_Type<"ExternalHashIndex", "externalhashindex
        StateMembersAttr getMembers();
     }];
 }
+// Existing table snapshot with certified key -> physical row arithmetic.
+def RowLocator : SubOperator_Type<"RowLocator", "row_locator", [State,LookupAbleState]> {
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers);
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `>`";
+    let extraClassDeclaration = [{ StateMembersAttr getMembers(); }];
+}
 // Read-only external CSR state; payload columns are aligned with CSR slots.
 def ExternalCSRIndex : SubOperator_Type<"ExternalCSRIndex", "external_csr_index", [State,LookupAbleState]> {
     let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers);

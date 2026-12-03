@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "lingodb/compiler/Dialect/DB/IR/DBOps.h"
 #include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgOps.h"
 #include "lingodb/compiler/Dialect/RelAlg/Passes.h"
@@ -136,6 +137,8 @@ class HashJoinUtils {
       return {toHash, nullsEqual};
    }
 };
+#include "RowLocatorSelection.inc"
+
 class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations, mlir::OperationPass<mlir::func::FuncOp>> {
    virtual llvm::StringRef getArgument() const override { return "relalg-optimize-implementations"; }
 
@@ -667,6 +670,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
       for (auto* op : toErase) {
          op->erase();
       }
+      selectRowLocators(getOperation());
       toErase.clear();
       getOperation().walk([&](relalg::InnerJoinOp op) {
          auto usedColumns = op.getUsedColumns();
@@ -851,6 +855,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
       for (auto* op : toErase) {
          op->erase();
       }
+      selectRowLocators(getOperation());
    }
 };
 } // end anonymous namespace

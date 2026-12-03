@@ -23,3 +23,11 @@ std::shared_ptr<lingodb::runtime::CSRIndex> lingodb::runtime::Session::getCSRInd
    if (!index) index=std::make_shared<CSRIndex>(description, *this);
    return index;
 }
+
+#include "lingodb/runtime/RowLocator.h"
+std::shared_ptr<lingodb::runtime::RowLocator> lingodb::runtime::Session::getRowLocator(const std::string& description) {
+   std::lock_guard<std::mutex> guard(rowLocatorMutex);
+   auto& locator=rowLocators[description];
+   if (!locator) locator=std::make_shared<RowLocator>(description,*this);
+   return locator;
+}

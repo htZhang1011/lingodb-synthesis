@@ -8,6 +8,7 @@ add_mlir_dialect_library(MLIRRelAlg
         Transforms/ColumnFolding.cpp
         Transforms/ExtractNestedOperators.cpp
         Transforms/SimplifyAggregations.cpp
+        Transforms/AggregateFilter.cpp
         Transforms/DecomposeLambdas.cpp
         Transforms/CombinePredicates.cpp
         Transforms/OptimizeImplementations.cpp

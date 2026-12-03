@@ -37,6 +37,7 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCSRPropertiesPass(catalog));
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createReduceGroupByKeysPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createExpandTransitiveEqualities());
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createAggregateFilterPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeJoinOrderPass());
 
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCombinePredicatesPass());
@@ -52,6 +53,7 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createIntroduceTmpPass());
 }
 void relalg::registerQueryOptimizationPasses() {
+   ::mlir::registerPass([](){return relalg::createAggregateFilterPass();});
    ::mlir::registerPass([](){return relalg::createForceCSRGroupJoinPass();});
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
       return relalg::createExtractNestedOperatorsPass();

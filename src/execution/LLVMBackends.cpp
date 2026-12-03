@@ -38,6 +38,10 @@
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include <array>
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/IR/Verifier.h"
@@ -58,12 +62,49 @@
 #include <dlfcn.h>
 #include <spawn.h>
 #include <unistd.h>
+#include <sys/resource.h>
+#include <cerrno>
 
 // should be declared as a part of unistd.h, but fails on macos 15
 extern char** environ;
 
 namespace {
 namespace utility = lingodb::utility;
+
+// Opt-in diagnostic for serialized runtime calls in the generated main.
+// Loop-body calls and parallel callbacks are deliberately not instrumented.
+static std::vector<std::string> replayStageNames;
+static thread_local std::array<uint64_t,256> replayStageStart{},replayStageNs{};
+static void replayStageMark(uint32_t id,uint32_t end) {
+   auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+   if(end)replayStageNs.at(id)+=now-replayStageStart.at(id);
+   else replayStageStart.at(id)=now;
+}
+static bool replayStagesEnabled() {
+   const char* flag=std::getenv("LINGODB_REPLAY_STAGES");
+   return flag && std::string_view(flag)=="1";
+}
+static void instrumentReplayStages(llvm::Module* module) {
+   if(!replayStagesEnabled())return;
+   replayStageNames.clear();
+   auto* main=module->getFunction("main");if(!main)return;
+   llvm::DominatorTree dom(*main);llvm::LoopInfo loops(dom);
+   llvm::SmallVector<llvm::CallInst*> calls;
+   for(auto& inst:llvm::instructions(main)) {
+      auto* call=llvm::dyn_cast<llvm::CallInst>(&inst);
+      if(call && call->getCalledFunction() && !call->getCalledFunction()->isIntrinsic()
+         && !loops.getLoopFor(call->getParent()))calls.push_back(call);
+   }
+   if(calls.size()>replayStageNs.size())throw std::runtime_error("too many main call stages");
+   auto& ctx=module->getContext();
+   auto mark=module->getOrInsertFunction("lingodb_replay_stage_mark",llvm::FunctionType::get(llvm::Type::getVoidTy(ctx),{llvm::Type::getInt32Ty(ctx),llvm::Type::getInt32Ty(ctx)},false));
+   for(auto* call:calls) {
+      unsigned id=replayStageNames.size();replayStageNames.push_back(call->getCalledFunction()->getName().str());
+      llvm::IRBuilder<> before(call);before.CreateCall(mark,{before.getInt32(id),before.getInt32(0)});
+      llvm::IRBuilder<> after(call->getNextNode());after.CreateCall(mark,{after.getInt32(id),after.getInt32(1)});
+   }
+}
+
 utility::Tracer::Event execution("Execution", "run");
 
 utility::Tracer::Event llvmCodeGen("Compilation", "LLVMCodeGen");
@@ -403,6 +444,8 @@ class LLVMBackend {
 
       engine->registerSymbols([&](llvm::orc::MangleAndInterner interner) {
          auto symbolMap = llvm::orc::SymbolMap();
+         if(replayStagesEnabled())symbolMap[interner("lingodb_replay_stage_mark")]=
+            llvm::orc::ExecutorSymbolDef(llvm::orc::ExecutorAddr::fromPtr(&replayStageMark),llvm::JITSymbolFlags::Exported);
          util::FunctionHelper::visitAllFunctions([&](std::string s, void* ptr) {
             symbolMap[interner(s)] = llvm::orc::ExecutorSymbolDef(llvm::orc::ExecutorAddr::fromPtr(ptr), llvm::JITSymbolFlags::Exported);
          });
@@ -876,6 +919,7 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
          }
          auto startLLVMIRPasses = std::chrono::high_resolution_clock::now();
          auto error = performDefaultLLVMPasses(module);
+         if(!error)instrumentReplayStages(module);
          auto endLLVMIRPasses = std::chrono::high_resolution_clock::now();
          llvmPassesTime = std::chrono::duration_cast<std::chrono::microseconds>(endLLVMIRPasses - startLLVMIRPasses).count() / 1000.0;
          return error;
@@ -908,13 +952,50 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
       if(const char* count=std::getenv("LINGODB_REPLAY_RUNS")) {
          size_t repeats=std::stoul(count);
          if(repeats>1000)throw std::runtime_error("replay limited to 1000 calls");
+         // Optional external gate: both variants compile once, then a driver
+         // alternates complete calls. Pipe waits and accounting are outside
+         // the mainFunc timer; absent these settings the old replay is unchanged.
+         const char* gateInSetting=std::getenv("LINGODB_REPLAY_GATE_IN");
+         const char* gateOutSetting=std::getenv("LINGODB_REPLAY_GATE_OUT");
+         if(bool(gateInSetting)!=bool(gateOutSetting))
+            throw std::runtime_error("replay gate needs both pipe descriptors");
+         int gateIn=gateInSetting?std::stoi(gateInSetting):-1;
+         int gateOut=gateOutSetting?std::stoi(gateOutSetting):-1;
+         auto gateRead=[&](char expected) {
+            if(gateIn<0)return;
+            char token;ssize_t n;
+            do {n=::read(gateIn,&token,1);}while(n<0 && errno==EINTR);
+            if(n!=1 || token!=expected)throw std::runtime_error("replay gate protocol failed");
+         };
+         auto gateWrite=[&](char token) {
+            if(gateOut<0)return;
+            ssize_t n;do {n=::write(gateOut,&token,1);}while(n<0 && errno==EINTR);
+            if(n!=1)throw std::runtime_error("replay gate acknowledgement failed");
+         };
+         const bool cpuAudit=std::getenv("LINGODB_REPLAY_CPU") && std::string_view(std::getenv("LINGODB_REPLAY_CPU"))=="1";
+         auto cpuMicros=[](const rusage& u) {
+            return int64_t(u.ru_utime.tv_sec+u.ru_stime.tv_sec)*1000000+
+               u.ru_utime.tv_usec+u.ru_stime.tv_usec;
+         };
+         gateWrite('R');
          for(size_t i=0;i<repeats;++i) {
+            gateRead('G');
             runtime::setCurrentExecutionContext(executionContext);
             runtime::scan_audit::begin();
+            if(replayStagesEnabled())replayStageNs.fill(0);
+            rusage cpuBefore{},cpuAfter{};
+            if(cpuAudit)getrusage(RUSAGE_SELF,&cpuBefore);
             auto begin=std::chrono::steady_clock::now();
             mainFunc();
             auto end=std::chrono::steady_clock::now();
+            if(cpuAudit)getrusage(RUSAGE_SELF,&cpuAfter);
             auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(end-begin).count();
+            if(cpuAudit)std::cerr<<"REPLAY_CPU iteration="<<i
+               <<" cpu_us="<<cpuMicros(cpuAfter)-cpuMicros(cpuBefore)
+               <<" voluntary_switches="<<cpuAfter.ru_nvcsw-cpuBefore.ru_nvcsw
+               <<" involuntary_switches="<<cpuAfter.ru_nivcsw-cpuBefore.ru_nivcsw<<'\n';
+            if(replayStagesEnabled())for(size_t stage=0;stage<replayStageNames.size();++stage)
+               std::cerr<<"REPLAY_STAGE iteration="<<i<<" id="<<stage<<" ns="<<replayStageNs[stage]<<" name="<<replayStageNames[stage]<<'\n';
             auto result=executionContext->getResultOfType<runtime::ArrowTable>(0);
             if(!result)throw std::runtime_error("replay requires a query result");
             auto table=result.value()->get();
@@ -932,7 +1013,10 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
             }
             runtime::scan_audit::finish(ns);
             executionContext->resetForReplay();
+            gateWrite('D');
          }
+         // Hold the ordinary post-replay call until all measured variants finish.
+         gateRead('F');
       }
       runtime::scan_audit::begin();
       auto executionStart = std::chrono::high_resolution_clock::now();

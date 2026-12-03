@@ -2,6 +2,7 @@
 #define LINGODB_RUNTIME_STORAGE_LINGODBTABLE_H
 
 #include "TableStorage.h"
+#include "lingodb/runtime/storage/ScanIndex.h"
 #include "lingodb/catalog/TableCatalogEntry.h"
 
 #include <functional>
@@ -49,12 +50,9 @@ class LingoDBTable : public TableStorage {
    ColumnStatisticsMap columnStatistics;
    size_t numRows;
    bool loaded = false;
-   bool sortedChecked = false;
-   std::optional<size_t> sortedColumn;
-   std::vector<size_t> sortedChunks;
-   std::vector<int32_t> sortedChunkMax;
-   void ensureSortedProperty();
-   size_t sortedBound(int32_t value, bool upper) const;
+   bool scanIndexesChecked = false;
+   std::vector<std::shared_ptr<const ScanIndex>> scanIndexes;
+   void ensureScanIndexes();
    //todo: somehow we must be aware of the indices that are built on this table, and update them...
    public:
    LingoDBTable(std::string fileName, std::shared_ptr<arrow::Schema> schema);

@@ -1,3 +1,5 @@
+#include <cmath>
+#include <cstdlib>
 #include "lingodb/compiler/Dialect/DB/IR/DBOps.h"
 #include "lingodb/compiler/Dialect/RelAlg/ColumnSet.h"
 #include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgDialect.h"
@@ -285,6 +287,35 @@ class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::fu
       }
       return false;
    }
+   // Undo only order-preserving widening casts whose literal is exactly
+   // representable by the stored key. Out-of-domain literals stay compiled.
+   bool getComparisonColumn(mlir::Value value, relalg::BaseTableOp base,
+      const std::variant<std::string,int64_t,double>& constant,
+      std::string& name, bool& nullable) {
+      if(getColumnName(value,base,name,nullable))return true;
+      bool widened=false;
+      while(auto cast=value.getDefiningOp<db::CastOp>()) {
+         auto from=getBaseType(cast.getVal().getType()),to=getBaseType(cast.getType());
+         auto fi=mlir::dyn_cast<mlir::IntegerType>(from),ti=mlir::dyn_cast<mlir::IntegerType>(to);
+         auto ff=mlir::dyn_cast<mlir::FloatType>(from),tf=mlir::dyn_cast<mlir::FloatType>(to);
+         if(!((fi&&ti&&fi.getWidth()<ti.getWidth())||(ff&&tf&&ff.getWidth()==32&&tf.getWidth()==64)))break;
+         widened=true;value=cast.getVal();
+      }
+      if(!widened||!getColumnName(value,base,name,nullable))return false;
+      auto type=getBaseType(value.getType());
+      if(auto i=mlir::dyn_cast<mlir::IntegerType>(type)) {
+         auto v=std::get_if<int64_t>(&constant);if(!v)return false;
+         return i.getWidth()==64||(i.getWidth()<64&&*v>=-(int64_t(1)<<(i.getWidth()-1))&&*v<(int64_t(1)<<(i.getWidth()-1)));
+      }
+      if(type.isF32()) {
+         double v;
+         if(auto d=std::get_if<double>(&constant))v=*d;
+         else if(auto i=std::get_if<int64_t>(&constant))v=static_cast<double>(*i);
+         else {const auto& text=std::get<std::string>(constant);char* end=nullptr;v=std::strtod(text.c_str(),&end);if(end!=text.c_str()+text.size())return false;}
+         return std::isfinite(v)&&static_cast<double>(static_cast<float>(v))==v;
+      }
+      return false;
+   }
    bool getConstant(mlir::Value val, std::variant<std::string, int64_t, double>& outConst) {
       auto constOp = mlir::dyn_cast_or_null<db::ConstantOp>(val.getDefiningOp());
       if (!constOp) return false;
@@ -332,11 +363,11 @@ class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::fu
          std::string columnName;
          bool colNullable;
          lingodb::runtime::FilterOp cmpMode = convertCmpMode(stringifyDBCmpPredicate(condOp.getPredicate()).str());
-         if (getColumnName(condOp.getLeft(), baseTableOp, columnName, colNullable) &&
-             getConstant(condOp.getRight(), constValue)) {
+         if (getConstant(condOp.getRight(), constValue) &&
+             getComparisonColumn(condOp.getLeft(), baseTableOp, constValue, columnName, colNullable)) {
             // left is column, right is constant
-         } else if (getColumnName(condOp.getRight(), baseTableOp, columnName, colNullable) &&
-                    getConstant(condOp.getLeft(), constValue)) {
+         } else if (getConstant(condOp.getLeft(), constValue) &&
+                    getComparisonColumn(condOp.getRight(), baseTableOp, constValue, columnName, colNullable)) {
             // right is column, left is constant
             // reverse cmp mode
             cmpMode = reverseCmpMode(cmpMode);
@@ -359,9 +390,10 @@ class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::fu
          bool colNullable;
          if (getBaseType(betweenOp.getVal().getType()) != betweenOp.getLower().getType()) return false;
          if (getBaseType(betweenOp.getVal().getType()) != betweenOp.getUpper().getType()) return false;
-         if (getColumnName(betweenOp.getVal(), baseTableOp, columnName, colNullable) &&
-             getConstant(betweenOp.getLower(), lowerConst) &&
-             getConstant(betweenOp.getUpper(), upperConst)) {
+         if (getConstant(betweenOp.getLower(), lowerConst) &&
+             getConstant(betweenOp.getUpper(), upperConst) &&
+             getComparisonColumn(betweenOp.getVal(), baseTableOp, lowerConst, columnName, colNullable) &&
+             getComparisonColumn(betweenOp.getVal(), baseTableOp, upperConst, columnName, colNullable)) {
             if (colNullable) {
                lingodb::runtime::FilterDescription desc{.columnName = columnName, .columnId = 0, .op = lingodb::runtime::FilterOp::NOTNULL, .value = 0, .values = {}};
                appendRestrictions(baseTableOp, {desc});

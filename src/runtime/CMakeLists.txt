@@ -38,6 +38,7 @@ add_library(runtime OBJECT
         Session.cpp
         storage/LingoDBTable.cpp
         storage/Restrictions.cpp
+        storage/ScanIndex.cpp
 )
 set(COMPILE_DEFS "")
 if (ENABLE_GPU_BACKEND)

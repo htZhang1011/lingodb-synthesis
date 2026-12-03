@@ -259,7 +259,8 @@ void LingoDBTable::append(const std::shared_ptr<arrow::Table>& table) {
 }
 void LingoDBTable::append(const std::vector<std::shared_ptr<arrow::RecordBatch>>& toAppend) {
    ensureLoaded();
-   sortedChecked = false;
+   scanIndexesChecked = false;
+   scanIndexes.clear();
    for (auto& batch : toAppend) {
       if (batch->schema()->Equals(*schema)) {
          tableData.push_back(TableChunk{batch, numRows});
@@ -309,44 +310,14 @@ void LingoDBTable::ensureLoaded() {
       }
       tableData = loadTable(dbDir + "/" + fileName);
    }
-   ensureSortedProperty();
+   ensureScanIndexes();
 }
-// Experimental sorted DATE32 access, enabled by an explicit sidecar declaration.
-void LingoDBTable::ensureSortedProperty() {
-   if (sortedChecked) return;
-   sortedColumn.reset(); sortedChunks.clear(); sortedChunkMax.clear();
-   std::ifstream declaration(dbDir + "/" + fileName + ".sorted");
-   std::string column;
-   if (!declaration || !std::getline(declaration, column)) { sortedChecked = true; return; }
-   auto started = std::chrono::steady_clock::now();
-   int col = schema->GetFieldIndex(column);
-   if (col < 0 || schema->field(col)->type()->id() != arrow::Type::DATE32)
-      throw std::runtime_error("sorted declaration requires a DATE32 column: " + column);
-   std::optional<int32_t> previous;
-   for (size_t i = 0; i < tableData.size(); ++i) {
-      const auto& a = static_cast<const arrow::Date32Array&>(*tableData[i].data()->column(col));
-      if (a.null_count()) throw std::runtime_error("sorted DATE32 prototype rejects NULLs");
-      for (int64_t j = 0; j < a.length(); ++j) {
-         int32_t v = a.Value(j);
-         if (previous && v < *previous) throw std::runtime_error("sorted declaration violated: " + fileName);
-         previous = v;
-      }
-      if (a.length()) { sortedChunks.push_back(i); sortedChunkMax.push_back(a.Value(a.length()-1)); }
-   }
-   sortedColumn = static_cast<size_t>(col); sortedChecked = true;
-   double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-   std::cerr << "SORTED_VALIDATE table=" << fileName << " rows=" << numRows << " chunks=" << sortedChunks.size() << " ms=" << ms << '\n';
-}
-
-size_t LingoDBTable::sortedBound(int32_t value, bool upper) const {
-   auto it = upper ? std::upper_bound(sortedChunkMax.begin(), sortedChunkMax.end(), value)
-                   : std::lower_bound(sortedChunkMax.begin(), sortedChunkMax.end(), value);
-   if (it == sortedChunkMax.end()) return numRows;
-   const auto& chunk = tableData[sortedChunks[it-sortedChunkMax.begin()]];
-   const auto& a = static_cast<const arrow::Date32Array&>(*chunk.data()->column(*sortedColumn));
-   const int32_t* p = a.raw_values();
-   const int32_t* found = upper ? std::upper_bound(p, p+a.length(), value) : std::lower_bound(p, p+a.length(), value);
-   return chunk.startRowId + (found-p);
+void LingoDBTable::ensureScanIndexes() {
+   if(scanIndexesChecked)return;
+   std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+   for(const auto& chunk:tableData)batches.push_back(chunk.data());
+   auto indexes=ScanIndex::load(dbDir,fileName,schema,batches,numRows);
+   scanIndexes=std::move(indexes);scanIndexesChecked=true;
 }
 
 void LingoDBTable::serialize(lingodb::utility::Serializer& serializer) const {
@@ -664,31 +635,28 @@ std::unique_ptr<scheduler::Task> LingoDBTable::createScanTask(const ScanConfig& 
    }
    size_t begin = 0, end = numRows, consumed = 0;
    auto filters = scanConfig.filters;
-   const char* enabled = std::getenv("LINGODB_SORTED_RANGE");
-   if ((!enabled || std::string_view(enabled) == "1") && sortedColumn) {
-      std::vector<FilterDescription> residual;
-      for (const auto& f : filters) {
-         bool usable = f.columnName == schema->field(*sortedColumn)->name() &&
-                       std::holds_alternative<std::string>(f.value) &&
-                       (f.op == FilterOp::EQ || f.op == FilterOp::LT || f.op == FilterOp::LTE || f.op == FilterOp::GT || f.op == FilterOp::GTE);
-         int32_t value;
-         if (usable) {
-            const auto& s = std::get<std::string>(f.value);
-            usable = arrow::internal::ParseValue<arrow::Date32Type>(s.data(), s.size(), &value);
-         }
-         if (!usable) { residual.push_back(f); continue; }
-         switch (f.op) {
-            case FilterOp::EQ: begin = std::max(begin, sortedBound(value, false)); end = std::min(end, sortedBound(value, true)); break;
-            case FilterOp::LT: end = std::min(end, sortedBound(value, false)); break;
-            case FilterOp::LTE: end = std::min(end, sortedBound(value, true)); break;
-            case FilterOp::GT: begin = std::max(begin, sortedBound(value, true)); break;
-            case FilterOp::GTE: begin = std::max(begin, sortedBound(value, false)); break;
-            default: break;
-         }
-         ++consumed;
+   const char* selected=std::getenv("LINGODB_SCAN_INDEX");
+   std::string_view mode=selected?selected:"auto";
+   if(mode!="auto"&&mode!="none"&&mode!="sorted"&&mode!="csr")
+      throw std::runtime_error("invalid LINGODB_SCAN_INDEX mode");
+   const char* legacy=std::getenv("LINGODB_SORTED_RANGE");
+   std::vector<FilterDescription> residual;
+   for(const auto& f:filters) {
+      bool handled=false;
+      if(mode!="none")for(const auto& index:scanIndexes) {
+         if(mode!="auto"&&mode!=index->kind())continue;
+         if(std::string_view(index->kind())=="sorted"&&legacy&&std::string_view(legacy)=="0")continue;
+         auto range=index->lookup(f);
+         if(!range)continue;
+         begin=std::max(begin,range->begin);end=std::min(end,range->end);++consumed;handled=true;
+         if(const char* trace=std::getenv("LINGODB_RANGE_TRACE");trace&&std::string_view(trace)=="1")
+            std::cerr<<"SCAN_INDEX_USE table="<<fileName<<" kind="<<index->kind()<<" column="<<index->column()
+                     <<" begin="<<range->begin<<" end="<<range->end<<'\n';
+         break;
       }
-      filters = std::move(residual);
+      if(!handled)residual.push_back(f);
    }
+   filters=std::move(residual);
    if (end < begin) end = begin;
    std::shared_ptr<std::vector<TableChunk>> slices;
    if (consumed) {

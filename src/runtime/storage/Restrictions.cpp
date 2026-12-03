@@ -419,9 +419,11 @@ std::unique_ptr<lingodb::runtime::Restrictions> lingodb::runtime::Restrictions::
             }
             break;
          }
+         case arrow::Type::FLOAT:
          case arrow::Type::DOUBLE: {
             if (filterDesc.op == FilterOp::IN) {
-               restrictions->filters.push_back({createSimpleTypeFilter<double, double>(filterDesc.op, filterDesc), colId});
+               if(type->id()==arrow::Type::FLOAT) restrictions->filters.push_back({createSimpleTypeFilter<float, double>(filterDesc.op, filterDesc), colId});
+               else restrictions->filters.push_back({createSimpleTypeFilter<double, double>(filterDesc.op, filterDesc), colId});
             } else {
                double value;
                if (std::holds_alternative<double>(filterDesc.value)) value=std::get<double>(filterDesc.value);
@@ -431,7 +433,8 @@ std::unique_ptr<lingodb::runtime::Restrictions> lingodb::runtime::Restrictions::
                   value=std::stod(text,&parsed);
                   if(parsed!=text.size())throw std::runtime_error("invalid double filter constant");
                } else throw std::runtime_error("unsupported double filter constant");
-               restrictions->filters.push_back({createSimpleTypeSimpleFilters<double>(filterDesc.op,value), colId});
+               if(type->id()==arrow::Type::FLOAT) restrictions->filters.push_back({createSimpleTypeSimpleFilters<float>(filterDesc.op,static_cast<float>(value)), colId});
+               else restrictions->filters.push_back({createSimpleTypeSimpleFilters<double>(filterDesc.op,value), colId});
             }
             break;
          }

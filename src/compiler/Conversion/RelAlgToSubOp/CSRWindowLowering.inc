@@ -1,6 +1,6 @@
 // A full-partition Window with a declared CSR domain. No global candidate
 // materialization, hash partitioning, or aggregate-state merge across workers.
-static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange inputs,mlir::ConversionPatternRewriter& rewriter) {
+static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange inputs,relalg::ColumnSet required,mlir::ConversionPatternRewriter& rewriter) {
    auto loc=op.getLoc();auto* ctx=rewriter.getContext();auto left=inputs[0],right=inputs[1];
    relalg::WindowOp win;for(auto& node:op.getNestedFn().front())if(auto w=mlir::dyn_cast<relalg::WindowOp>(node))win=w;
    if(!win)return op.emitError("CSR Window semantic body is missing");
@@ -46,7 +46,11 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
       for(auto& fn:functions){auto m=createMember(ctx,"window_aggr",fn->getStateType());members.push_back(m);names.push_back(subop::MemberAttr::get(ctx,m));stateMapping.push_back({m,fn->getDestAttribute()});}
       auto stateType=subop::SimpleStateType::get(ctx,createStateMembersAttr(ctx,members));
       auto state=rewriter.create<subop::CreateSimpleStateOp>(loc,stateType);state.getInitFn().push_back(createAggrFuncInitialValueBlock(loc,rewriter,functions));
-      auto columns=relalg::ColumnSet::fromArrayAttr(op.getAvailableCols());columns.remove(win.getCreatedColumns());
+      // Aggregate inputs are consumed in the first pass; only downstream
+      // input columns cross the candidate buffer. CSR equality lets the outer
+      // tuple supply the inner key after the partition has been evaluated.
+      auto columns=required; columns.remove(win.getCreatedColumns());
+      columns.remove(relalg::ColumnSet::from(rightKey));
       MaterializationHelper payload(columns,ctx);auto bufferType=subop::BufferType::get(ctx,payload.createStateMembersAttr());
       auto buffer=rewriter.create<subop::GenericCreateOp>(loc,bufferType);buffer->setAttr("initial_capacity",rewriter.getI64IntegerAttr(4));
       auto rows=rewriter.create<subop::ScanListOp>(loc,list,entryDef);
@@ -91,6 +95,12 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
       auto output=rewriter.create<subop::GatherOp>(loc,finalBound,finalRef,createColumnDefMemberMappingAttr(ctx,stateMapping));
       rewriter.create<tuples::ReturnOp>(loc,output.getResult());
    }
-   rewriter.replaceOp(op,nested.getResult());rewriter.eraseOp(scan);if(external->use_empty())rewriter.eraseOp(external);
+   mlir::Value result=nested.getResult();
+   if(required.contains(&rightKey.getColumn())) {
+      auto alias=cm.createDef(&rightKey.getColumn(),rewriter.getArrayAttr({leftKey}));
+      result=rewriter.create<subop::RenamingOp>(loc,result,rewriter.getArrayAttr({alias}));
+   }
+
+   rewriter.replaceOp(op,result);rewriter.eraseOp(scan);if(external->use_empty())rewriter.eraseOp(external);
    return success();
 }

@@ -3016,11 +3016,13 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
 #include "CSRWindowLowering.inc"
 
 class NestedLowering : public OpConversionPattern<relalg::NestedOp> {
+   const RequiredColumnsMap& requiredColumns;
    public:
-   using OpConversionPattern<relalg::NestedOp>::OpConversionPattern;
+   NestedLowering(MLIRContext* context, const RequiredColumnsMap& required)
+      : OpConversionPattern<relalg::NestedOp>(context), requiredColumns(required) {}
 
    LogicalResult matchAndRewrite(relalg::NestedOp nestedOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
-      if(nestedOp->hasAttr("csr_window")) return lowerCSRWindow(nestedOp,adaptor.getInputs(),rewriter);
+      if(nestedOp->hasAttr("csr_window")) return lowerCSRWindow(nestedOp,adaptor.getInputs(),requiredColumns.lookup(nestedOp),rewriter);
       if(nestedOp->hasAttr("csr_partial")) return lowerCSRPartial(nestedOp,adaptor.getInputs()[0],adaptor.getInputs()[1],rewriter);
       auto* b = &nestedOp.getNestedFn().front();
       auto* terminator = b->getTerminator();
@@ -3176,7 +3178,7 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    patterns.insert<UnionDistinctLowering>(typeConverter, ctxt);
    patterns.insert<CountingSetOperationLowering>(ctxt);
    patterns.insert<GroupJoinLowering>(ctxt);
-   patterns.insert<NestedLowering>(ctxt);
+   patterns.insert<NestedLowering>(ctxt, requiredColumns);
    patterns.insert<TrackTuplesLowering>(ctxt);
    patterns.insert<QueryOpLowering>(ctxt);
    patterns.insert<QueryReturnOpLowering>(ctxt);

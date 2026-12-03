@@ -54,7 +54,7 @@ module @querymodule  {
 // -----
 module @querymodule  {
   func.func @query() {
-    //CHECK: %0 = relalg.basetable  {table_identifier = "table1"} columns: {col1 => @table1::@col1({type = !db.string}), col2 => @table1::@col2({type = !db.string}), col3 => @table1::@col3({type = !db.string}), col4 => @table1_u_1::@col4({type = !db.string})}
+    //CHECK: %0 = relalg.basetable  {table_identifier = "table1"} columns: {col1 => @table1::@col1({type = !db.string}), col2 => @table1::@col2({type = !db.string}), col3 => @table1::@col3({type = !db.string}), col4 => @cse_scan::@col4({type = !db.string})}
     %0 = relalg.basetable {table_identifier = "table1"} columns:{ col1 => @table1::@col1({type = !db.string}),col2 => @table1::@col2({type = !db.string}),col3 => @table1::@col3({type = !db.string})}
     //CHECK: %1 = relalg.selection %0 (%arg0: !tuples.tuple){
   	%1 = relalg.selection %0 (%arg0: !tuples.tuple) {
@@ -76,7 +76,7 @@ module @querymodule  {
 
 	//CHECK: %4 = relalg.crossproduct %1, %3
   	%4 = relalg.crossproduct %1, %3
-  	//CHECK: %5:2 = relalg.tmp %4 [@table1::@col1,@table2::@col1,@table1::@col2,@table2::@col2,@table1_u_1::@col4] -> !tuples.tuplestream, !tuples.tuplestream
+    //CHECK: %5:2 = relalg.tmp %4 [@table1::@col1,@table2::@col1,@table1::@col2,@table2::@col2,@cse_scan::@col4] -> !tuples.tuplestream, !tuples.tuplestream
 
     %5 = relalg.basetable {table_identifier = "table1"} columns:{col4 => @table1_u_1::@col4({type = !db.string}), col1 => @table1_u_1::@col1({type = !db.string}),col2 => @table1_u_1::@col2({type = !db.string})}
   	%6 = relalg.selection %5 (%arg0: !tuples.tuple) {
@@ -94,7 +94,7 @@ module @querymodule  {
 		tuples.return %C6 : i1
 	}
   	%9 = relalg.crossproduct %6, %8
-    //CHECK: %6 = relalg.renaming %5#0 renamed : [@table1_u_1::@col1({type = !db.string})=[@table1::@col1],@table2_u_1::@col1({type = !db.string})=[@table2::@col1],@table1_u_1::@col2({type = !db.string})=[@table1::@col2],@table2_u_1::@col2({type = !db.string})=[@table2::@col2]]
+    //CHECK: %6 = relalg.renaming %5#0 renamed : [@table1_u_1::@col1({type = !db.string})=[@table1::@col1],@table2_u_1::@col1({type = !db.string})=[@table2::@col1],@table1_u_1::@col2({type = !db.string})=[@table1::@col2],@table2_u_1::@col2({type = !db.string})=[@table2::@col2],@table1_u_1::@col4({type = !db.string})=[@cse_scan::@col4]]
 
     //CHECK: %7 = relalg.crossproduct %5#1, %6
   	%10 = relalg.crossproduct %4, %9

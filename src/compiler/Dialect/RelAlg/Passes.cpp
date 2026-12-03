@@ -44,7 +44,14 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCombinePredicatesPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createEliminateNullableTypesPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createOptimizeImplementationsPass());
+   // Share relational work before access planning assigns state identities.
+   // The final CSE remains conservative about those identities.
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createCommonSubtreeEliminationPass(true));
+   pm.addPass(lingodb::compiler::createCanonicalizerPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createLateDimensionPass());
+   // Reserve executable CSR streams before join-to-membership rewriting.
+   // Window/group-join lowering still runs after dimension access planning.
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createForceCSRGroupJoinPass(true));
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createKeyedAccessPlanningPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createForceCSRGroupJoinPass());
    if (catalog) {

@@ -5,7 +5,7 @@ static void selectRowLocators(mlir::func::FuncOp function) {
       auto left=join->getAttrOfType<mlir::ArrayAttr>("leftHash");
       auto right=join->getAttrOfType<mlir::ArrayAttr>("rightHash");
       auto nulls=join->getAttrOfType<mlir::ArrayAttr>("nullsEqual");
-      if(!join->hasAttr("useHashJoin") || !left || !right || left.size()!=1 || right.size()!=1 ||
+      if(join->hasAttr("csr_join") || !join->hasAttr("useHashJoin") || !left || !right || left.size()!=1 || right.size()!=1 ||
          !nulls || nulls.size()!=1 || mlir::cast<mlir::IntegerAttr>(nulls[0]).getInt()!=0)return;
       for(unsigned side=0;side<2;++side) {
          auto base=join->getOperand(side).getDefiningOp<relalg::BaseTableOp>();

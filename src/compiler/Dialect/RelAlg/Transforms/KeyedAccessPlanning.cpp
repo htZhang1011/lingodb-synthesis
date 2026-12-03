@@ -152,7 +152,9 @@ class KeyedAccessPlanning : public mlir::PassWrapper<KeyedAccessPlanning,mlir::O
    f.walk([&](mlir::Operation* op){
       if(!mlir::isa<relalg::InnerJoinOp,relalg::SemiJoinOp>(op)||!simpleEquality(op))return;
       if(op->getParentOfType<relalg::NestedOp>())return; // do not hoist a correlated build to query scope
-      if(op->hasAttr("aggregate_filter_demand")||op->hasAttr("row_locator"))return;
+      // CSR is an executable access choice, not a generic equality join.
+      // Propagation may still optimize its outer input and consumers.
+      if(op->hasAttr("csr_join")||op->hasAttr("aggregate_filter_demand")||op->hasAttr("row_locator"))return;
       for(unsigned side:{1u,0u}){
          if(mlir::isa<relalg::SemiJoinOp>(op)&&side!=1)continue;
          annotate(op,side,fact(op->getOperand(side),joinKey(op,side)),b,remaining);

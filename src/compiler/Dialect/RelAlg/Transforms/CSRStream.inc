@@ -2,9 +2,10 @@
 // (D join Map(Filter(I))) join O  ->  D join Map(O CSR-join Filter(I)).
 // Keep all dimension predicates and casts; never cross an outer/semi join,
 // aggregation, shared producer, or predicate depending on the dimension.
-static void exposeCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec) {
+static bool exposeCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec) {
    llvm::SmallVector<relalg::InnerJoinOp> joins;f.walk([&](relalg::InnerJoinOp j){joins.push_back(j);});
    for(auto top:joins)for(bool swapTop:{false,true}) {
+      if(top->hasAttr("csr_exposed_dimension_join") || top->hasAttr("csr_join"))continue;
       auto lk=top->getAttrOfType<mlir::ArrayAttr>("leftHash"),rk=top->getAttrOfType<mlir::ArrayAttr>("rightHash");
       if(!lk||!rk||lk.size()!=1||rk.size()!=1)continue;
       auto subtree=swapTop?top.getLeft():top.getRight(),outer=swapTop?top.getRight():top.getLeft();
@@ -48,13 +49,21 @@ static void exposeCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec) {
          for(auto map:llvm::reverse(maps)){map->setOperand(0,next);map->moveAfter(previous);previous=map;next=map.getResult();}
          inner->setOperand(swapInner?0:1,next);inner->moveAfter(previous);
          top->setAttr("csr_exposed_dimension_join",mlir::UnitAttr::get(f.getContext()));
-         return;
+         return true;
       }
    }
+   return false;
 }
 static void forceCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec,const std::string& manifest) {
-   exposeCSRStream(f,spec);
+   // A query may contain independent occurrences of the same indexed relation.
+   // Each successful reassociation exposes one previously hidden CSR input.
+   while (exposeCSRStream(f,spec)) {}
    unsigned count=0;f.walk([&](relalg::InnerJoinOp join){
+      if (join->hasAttr("csr_join")) {
+         if (auto bound=join->getAttrOfType<mlir::StringAttr>("csr_manifest");
+             bound && bound.getValue()==manifest) ++count;
+         return; // Idempotent between access selection and final lowering.
+      }
       auto lk=join->getAttrOfType<mlir::ArrayAttr>("leftHash"),rk=join->getAttrOfType<mlir::ArrayAttr>("rightHash");if(!lk||!rk||lk.empty()||lk.size()!=rk.size())return;
       auto left=join.getLeft(),right=join.getRight();
       auto findBase=[](mlir::Value v){if(auto s=v.getDefiningOp<relalg::SelectionOp>())v=s.getRel();return v.getDefiningOp<relalg::BaseTableOp>();};
@@ -91,5 +100,5 @@ static void forceCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec,const
       join->setAttr("leftHash",lk);join->setAttr("rightHash",rk);join->setAttr("csr_join",mlir::UnitAttr::get(f.getContext()));join->setAttr("csr_manifest",mlir::StringAttr::get(f.getContext(),manifest));join->setAttr("impl",mlir::StringAttr::get(f.getContext(),"csr"));++count;
    });
    preferSmallCSRDimensionBuild(f,spec);
-   if(count!=1)throw std::runtime_error("forced CSR stream expected one matching join, found "+std::to_string(count));
+   if(count==0)throw std::runtime_error("forced CSR stream expected at least one matching join, found 0");
 }

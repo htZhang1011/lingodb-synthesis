@@ -147,6 +147,8 @@ class CommonSubtreeElimination : public mlir::PassWrapper<CommonSubtreeEliminati
    llvm::DenseMap<mlir::Value, mlir::Value> valueEquivalenceMap;
 
    public:
+   bool prepareAccess = false;
+   explicit CommonSubtreeElimination(bool prepareAccess = false) : prepareAccess(prepareAccess) {}
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CommonSubtreeElimination)
    llvm::StringRef getArgument() const override { return "relalg-cse"; }
 
@@ -173,6 +175,39 @@ class CommonSubtreeElimination : public mlir::PassWrapper<CommonSubtreeEliminati
 
       for (auto& region : funcOp->getRegions()) {
          traverseRegion(region);
+      }
+      // CSE introduces alias adapters. Before access planning, dead aliases must
+      // not masquerade as payload demand or widen the shared materialization.
+      // Do not prune after physical state bindings have been assigned.
+      if (prepareAccess) {
+         bool changed;
+         do {
+            changed = false;
+            funcOp.walk([&](relalg::RenamingOp rename) {
+               relalg::ColumnSet demanded;
+               llvm::SmallPtrSet<mlir::Operation*, 32> seen;
+               std::function<void(mlir::Value)> collect = [&](mlir::Value stream) {
+                  for (auto* user : stream.getUsers()) {
+                     if (!seen.insert(user).second) continue;
+                     if (auto op = mlir::dyn_cast<Operator>(user)) demanded.insert(op.getUsedColumns());
+                     if (auto mat = mlir::dyn_cast<relalg::MaterializeOp>(user))
+                        demanded.insert(relalg::ColumnSet::fromArrayAttr(mat.getCols()));
+                     for (auto result : user->getResults())
+                        if (mlir::isa<tuples::TupleStreamType>(result.getType())) collect(result);
+                  }
+               };
+               collect(rename.getResult());
+               llvm::SmallVector<mlir::Attribute> keep;
+               for (auto attr : rename.getColumns()) {
+                  auto def = mlir::cast<tuples::ColumnDefAttr>(attr);
+                  if (demanded.contains(&def.getColumn())) keep.push_back(attr);
+               }
+               if (keep.size() != rename.getColumns().size()) {
+                  rename.setColumnsAttr(mlir::ArrayAttr::get(&getContext(), keep));
+                  changed = true;
+               }
+            });
+         } while (changed);
       }
    }
 
@@ -295,6 +330,7 @@ class CommonSubtreeElimination : public mlir::PassWrapper<CommonSubtreeEliminati
                      physicallyMergeOps(leader, &op);
                   }
                   merged = true;
+                  break;
                }
             }
          }
@@ -734,6 +770,6 @@ class CommonSubtreeElimination : public mlir::PassWrapper<CommonSubtreeEliminati
 };
 } // namespace
 
-std::unique_ptr<mlir::Pass> relalg::createCommonSubtreeEliminationPass() {
-   return std::make_unique<CommonSubtreeElimination>();
+std::unique_ptr<mlir::Pass> relalg::createCommonSubtreeEliminationPass(bool prepareAccess) {
+   return std::make_unique<CommonSubtreeElimination>(prepareAccess);
 }

@@ -2205,7 +2205,7 @@ class WindowLowering : public OpConversionPattern<relalg::WindowOp> {
       std::vector<std::shared_ptr<OrderedWindowFunc>> orderedWindowFunctions;
    };
 
-   void analyze(relalg::WindowOp windowOp, AnalyzedWindow& analyzedWindow) const {
+   static void analyze(relalg::WindowOp windowOp, AnalyzedWindow& analyzedWindow) {
       tuples::ReturnOp terminator = mlir::cast<tuples::ReturnOp>(windowOp.getAggrFunc().front().getTerminator());
       llvm::DenseMap<mlir::Operation*, std::pair<relalg::OrderedAttributes, std::vector<std::shared_ptr<DistAggrFunc>>>> distinct;
       distinct.insert({nullptr, {relalg::OrderedAttributes::fromVec({}), {}}});
@@ -2958,12 +2958,14 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
 };
 
 #include "CSRPartialLowering.inc"
+#include "CSRWindowLowering.inc"
 
 class NestedLowering : public OpConversionPattern<relalg::NestedOp> {
    public:
    using OpConversionPattern<relalg::NestedOp>::OpConversionPattern;
 
    LogicalResult matchAndRewrite(relalg::NestedOp nestedOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
+      if(nestedOp->hasAttr("csr_window")) return lowerCSRWindow(nestedOp,adaptor.getInputs(),rewriter);
       if(nestedOp->hasAttr("csr_partial")) return lowerCSRPartial(nestedOp,adaptor.getInputs()[0],adaptor.getInputs()[1],rewriter);
       auto* b = &nestedOp.getNestedFn().front();
       auto* terminator = b->getTerminator();
@@ -3061,6 +3063,9 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
 
    relalg::AvailabilityCache availabilityCache;
    getOperation().walk([&](Operator op) {
+      // CSR Window owns its entire semantic region. Its block-argument
+      // relations are analyzed by the specialized lowering, not as free scans.
+      if(auto parent=op->getParentOfType<relalg::NestedOp>();parent&&parent->hasAttr("csr_window"))return;
       requiredColumns[op] = getRequired(op, requiredColumns, availabilityCache);
    });
 

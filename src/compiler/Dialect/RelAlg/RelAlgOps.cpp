@@ -385,6 +385,7 @@ void relalg::BaseTableOp::print(OpAsmPrinter& p) {
       arg.type = tupleStreamType;
    }
    if (parser.parseRegion(*result.addRegion(), regionArgs)) return failure();
+   if (parser.parseOptionalAttrDict(result.attributes)) return failure();
    result.addTypes(tupleStreamType);
    return mlir::success();
 }
@@ -399,6 +400,7 @@ void relalg::NestedOp::print(::mlir::OpAsmPrinter& p) {
    p.printOperands(getNestedFn().front().getArguments());
    p << ") ";
    p.printRegion(getNestedFn(), false, true);
+   p.printOptionalAttrDict((*this)->getAttrs(), {"used_cols", "available_cols"});
 }
 #define GET_OP_CLASSES
 #include "lingodb/compiler/Dialect/RelAlg/IR/RelAlgOps.cpp.inc"

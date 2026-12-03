@@ -122,6 +122,7 @@ static void preferSmallCSRDimensionBuild(mlir::func::FuncOp function,const nlohm
       join->setAttr("csr_small_dimension_build",mlir::UnitAttr::get(function.getContext()));
    });
 }
+#include "CSRWindow.inc"
 #include "CSRPartialAggregate.inc"
 #include "CSRStream.inc"
 class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::OperationPass<mlir::func::FuncOp>> {
@@ -132,6 +133,8 @@ class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::Opera
       if(csrManifest.getValue().empty()) return;
       try {
          auto spec=readSpec(); auto table=spec.at("table").get<std::string>(); auto key=spec.at("key").get<std::string>();
+         if(forceCSRWindow(getOperation(),spec,csrManifest.getValue())) return;
+         if(spec.value("strategy",std::string())=="window") throw std::runtime_error("CSR Window requested but no supported partition matched");
          if(spec.value("strategy",std::string())=="partial") { forceCSRPartial(getOperation(),spec,csrManifest.getValue()); return; }
          if(spec.value("strategy",std::string())=="stream") { forceCSRStream(getOperation(),spec,csrManifest.getValue()); return; }
          relalg::AvailabilityCache cache; unsigned applied=0;

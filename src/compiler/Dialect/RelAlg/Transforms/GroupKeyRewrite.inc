@@ -153,27 +153,84 @@ class LateDimensionPass : public mlir::PassWrapper<LateDimensionPass, mlir::Oper
             if (auto col = mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(a.getName()))) domains[&col.getColumn()] = mlir::cast<mlir::DictionaryAttr>(a.getValue());
          }
       });
+      // Propagate conservative ranges, not invented exact NDVs. Direct aliases
+      // retain the original certificate; non-injective expressions carry only
+      // min/max/non-nullness, which is what DenseSelection needs for capacity.
+      unsigned derived=0,renamed=0;
+      auto range=[&](int64_t lo,int64_t hi) {
+         return b.getDictionaryAttr({b.getNamedAttr("min",b.getI64IntegerAttr(lo)),
+            b.getNamedAttr("max",b.getI64IntegerAttr(hi)),
+            b.getNamedAttr("null_count",b.getI64IntegerAttr(0)),
+            b.getNamedAttr("derived_range",b.getUnitAttr())});
+      };
+      std::function<mlir::DictionaryAttr(mlir::Value,unsigned)> infer;
+      infer=[&](mlir::Value v,unsigned depth)->mlir::DictionaryAttr {
+         auto type=mlir::dyn_cast<mlir::IntegerType>(v.getType());
+         if(depth>32||!type||type.isUnsigned()||type.getWidth()>64)return {};
+         if(auto get=v.getDefiningOp<tuples::GetColumnOp>()) {
+            auto it=domains.find(&get.getAttr().getColumn());
+            return it==domains.end()?mlir::DictionaryAttr():it->second;
+         }
+         auto* op=v.getDefiningOp();if(!op)return {};
+         auto name=op->getName().getStringRef();
+         if(name=="db.constant"||name=="arith.constant") {
+            if(auto a=op->getAttrOfType<mlir::IntegerAttr>("value"))return range(a.getInt(),a.getInt());
+            return {};
+         }
+         if(auto cast=mlir::dyn_cast<db::CastOp>(op)) {
+            auto from=mlir::dyn_cast<mlir::IntegerType>(cast.getVal().getType());
+            if(!from||from.isUnsigned()||from.getWidth()>type.getWidth())return {};
+            return infer(cast.getVal(),depth+1);
+         }
+         auto nonnull=[](mlir::DictionaryAttr d) {
+            auto n=d?d.getAs<mlir::IntegerAttr>("null_count"):mlir::IntegerAttr();
+            return n&&n.getInt()==0;
+         };
+         auto bound=[](mlir::DictionaryAttr d,const char* n){return d.getAs<mlir::IntegerAttr>(n).getInt();};
+         if((name=="db.div"||name=="db.mod")&&op->getNumOperands()==2) {
+            auto x=infer(op->getOperand(0),depth+1),y=infer(op->getOperand(1),depth+1);
+            if(!nonnull(x)||!nonnull(y))return {};
+            int64_t lo=bound(x,"min"),hi=bound(x,"max"),c=bound(y,"min");
+            // No zero divisor, signed overflow, narrowing or negative remainder assumptions.
+            if(lo<0||c<=0||c!=bound(y,"max"))return {};
+            if(name=="db.div")return range(lo/c,hi/c);
+            if(lo==hi)return range(lo%c,lo%c);
+            if(lo/c==hi/c)return range(lo%c,hi%c);
+            return range(0,std::min(hi,c-1));
+         }
+         if(name=="arith.select"&&op->getNumOperands()==3) {
+            auto x=infer(op->getOperand(1),depth+1),y=infer(op->getOperand(2),depth+1);
+            if(!nonnull(x)||!nonnull(y))return {};
+            return range(std::min(bound(x,"min"),bound(y,"min")),std::max(bound(x,"max"),bound(y,"max")));
+         }
+         return {};
+      };
       bool changed;
       do {
-         changed = false;
-         f.walk([&](relalg::MapOp map) {
-            auto ret = mlir::cast<tuples::ReturnOp>(map.getPredicate().front().getTerminator());
-            for (auto [a, value] : llvm::zip(map.getComputedCols(), ret.getResults())) {
-               auto* dest = &mlir::cast<tuples::ColumnDefAttr>(a).getColumn();
-               if (domains.count(dest)) continue;
-               auto v = value;
-               if (auto cast = v.getDefiningOp<db::CastOp>()) {
-                  auto from = mlir::dyn_cast<mlir::IntegerType>(cast->getOperand(0).getType()), to = mlir::dyn_cast<mlir::IntegerType>(v.getType());
-                  if (!from || !to || from.getWidth() > to.getWidth()) continue;
-                  v = cast->getOperand(0);
+         changed=false;
+         f.walk([&](mlir::Operation* op) {
+            if(auto map=mlir::dyn_cast<relalg::MapOp>(op)) {
+               auto ret=mlir::cast<tuples::ReturnOp>(map.getPredicate().front().getTerminator());
+               for(auto [a,value]:llvm::zip(map.getComputedCols(),ret.getResults())) {
+                  auto* dest=&mlir::cast<tuples::ColumnDefAttr>(a).getColumn();
+                  if(domains.count(dest))continue;
+                  if(auto d=infer(value,0)){domains[dest]=d;changed=true;if(d.get("derived_range"))++derived;}
                }
-               if (auto get = v.getDefiningOp<tuples::GetColumnOp>()) {
-                  auto it = domains.find(&get.getAttr().getColumn());
-                  if (it != domains.end()) { domains[dest] = it->second; changed = true; }
+            } else if(auto rename=mlir::dyn_cast<relalg::RenamingOp>(op)) {
+               for(auto a:rename.getColumns()) {
+                  auto def=mlir::cast<tuples::ColumnDefAttr>(a);auto* dest=&def.getColumn();
+                  if(domains.count(dest))continue;
+                  auto from=mlir::dyn_cast_or_null<mlir::ArrayAttr>(def.getFromExisting());
+                  if(!from||from.size()!=1)continue;
+                  auto ref=mlir::dyn_cast<tuples::ColumnRefAttr>(from[0]);
+                  if(!ref||ref.getColumn().type!=dest->type)continue;
+                  auto it=domains.find(&ref.getColumn());
+                  if(it!=domains.end()){domains[dest]=it->second;changed=true;++renamed;}
                }
             }
          });
-      } while (changed);
+      } while(changed);
+      if(derived||renamed)llvm::errs()<<"GROUP_DOMAIN derived="<<derived<<" renamed="<<renamed<<"\n";
       auto& cm = ctx->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
       llvm::SmallVector<mlir::Attribute> all;
       for (auto [c, d] : domains) all.push_back(b.getDictionaryAttr({b.getNamedAttr("column", cm.createRef(c)), b.getNamedAttr("domain", d)}));

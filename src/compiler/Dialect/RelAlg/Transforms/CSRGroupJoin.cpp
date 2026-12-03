@@ -9,6 +9,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include <map>
+#include <functional>
 #include <arrow/api.h>
 #include <nlohmann/json.hpp>
 #include <fstream>

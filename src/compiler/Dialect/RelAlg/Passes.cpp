@@ -56,6 +56,7 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createPlanReferenceAccessPass());
 }
 void relalg::registerQueryOptimizationPasses() {
+   ::mlir::registerPass([](){return relalg::createLateDimensionPass();});
    ::mlir::registerPass([](){return relalg::createPlanReferenceAccessPass();});
    ::mlir::registerPass([](){return relalg::createKeyedAccessPlanningPass();});
    ::mlir::registerPass([](){return relalg::createAggregateFilterPass();});

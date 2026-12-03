@@ -15,6 +15,7 @@ add_mlir_dialect_library(MLIRRelAlg
         Transforms/CSRGroupJoin.cpp
         Transforms/PropagateConstraints.cpp
         Transforms/IntroduceTmp.cpp
+        Transforms/PlanReferenceAccess.cpp
         Transforms/CommonSubtreeElimination.cpp
         Transforms/Unnesting.cpp
         Transforms/Pushdown.cpp

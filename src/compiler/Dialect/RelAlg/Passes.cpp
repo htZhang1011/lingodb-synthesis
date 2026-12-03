@@ -52,8 +52,10 @@ void relalg::createQueryOptPipeline(mlir::OpPassManager& pm, lingodb::catalog::C
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createCommonSubtreeEliminationPass());
    pm.addPass(lingodb::compiler::createCanonicalizerPass());
    pm.addNestedPass<mlir::func::FuncOp>(relalg::createIntroduceTmpPass());
+   pm.addNestedPass<mlir::func::FuncOp>(relalg::createPlanReferenceAccessPass());
 }
 void relalg::registerQueryOptimizationPasses() {
+   ::mlir::registerPass([](){return relalg::createPlanReferenceAccessPass();});
    ::mlir::registerPass([](){return relalg::createAggregateFilterPass();});
    ::mlir::registerPass([](){return relalg::createWindowPredicatesPass();});
    ::mlir::registerPass([](){return relalg::createForceCSRGroupJoinPass();});

@@ -34,6 +34,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <iostream>
+#include <map>
 
 using namespace mlir;
 
@@ -44,6 +45,16 @@ using MemberCollector = llvm::SmallVector<Member>;
 using DefMappingCollector = llvm::SmallVector<subop::DefMappingPairT>;
 using RefMappingCollector = llvm::SmallVector<subop::RefMappingPairT>;
 using RequiredColumnsMap = llvm::DenseMap<Operator, relalg::ColumnSet>;
+struct ReferenceBinding {
+   tuples::ColumnDefAttr reference;
+   DefMappingCollector mapping;
+};
+// Plan IDs are scoped to a function.
+using ReferenceBindings = std::map<std::pair<mlir::Operation*, int64_t>, ReferenceBinding>;
+static auto referencePlanKey(mlir::Operation* op, int64_t id) {
+   return std::make_pair(op->getParentOfType<mlir::func::FuncOp>().getOperation(), id);
+}
+
 struct RelalgToSubOpLoweringPass
    : public PassWrapper<RelalgToSubOpLoweringPass, OperationPass<ModuleOp>> {
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RelalgToSubOpLoweringPass)
@@ -1320,12 +1331,40 @@ class CrossProductLowering : public OpConversionPattern<relalg::CrossProductOp> 
 #include "CSRStreamLowering.inc"
 class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
    const RequiredColumnsMap& requiredColumns;
+   ReferenceBindings& referenceBindings;
 
    public:
-   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns) {}
+   InnerJoinNLLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, ReferenceBindings& bindings)
+      : OpConversionPattern<relalg::InnerJoinOp>(typeConverter, context), requiredColumns(requiredColumns), referenceBindings(bindings) {}
 
    LogicalResult matchAndRewrite(relalg::InnerJoinOp innerJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
+      if (auto id = innerJoinOp->getAttrOfType<mlir::IntegerAttr>("reference_rejoin")) {
+         auto it = referenceBindings.find(referencePlanKey(innerJoinOp, id.getInt()));
+         if (it == referenceBindings.end()) return innerJoinOp.emitError("reference source was not lowered");
+         auto side = innerJoinOp->getAttrOfType<mlir::IntegerAttr>("reference_source_side").getInt();
+         auto stream = side == 0 ? adaptor.getRight() : adaptor.getLeft();
+         auto unused = side == 0 ? adaptor.getLeft() : adaptor.getRight();
+         auto needed = requiredColumns.lookup(innerJoinOp);
+         needed.insert(innerJoinOp.getUsedColumns());
+         DefMappingCollector mapping;
+         for (auto [member, def] : it->second.mapping)
+            if (needed.contains(&def.getColumn())) mapping.push_back({member, def});
+         auto& cm = getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+         auto gathered = rewriter.create<subop::GatherOp>(innerJoinOp.getLoc(), stream,
+            cm.createRef(&it->second.reference.getColumn()), createColumnDefMemberMappingAttr(getContext(), mapping));
+         gathered->setAttr("reference_rejoin", id);
+         // Non-key residual predicates keep their original SQL semantics.
+         auto result = translateSelection(gathered, innerJoinOp.getPredicate(), rewriter, innerJoinOp.getLoc());
+         rewriter.replaceOp(innerJoinOp, result);
+         // Remove only the dead direct scan for the now eliminated join input.
+         if (auto g = unused.getDefiningOp<subop::GatherOp>(); g && g->use_empty()) {
+            auto scan = g.getStream().getDefiningOp<subop::ScanRefsOp>();
+            rewriter.eraseOp(g);
+            if (scan && scan->use_empty()) rewriter.eraseOp(scan);
+         }
+         llvm::errs() << "REFERENCE_REJOIN_LOWERED id=" << id.getInt() << "\n";
+         return success();
+      }
       if(innerJoinOp->hasAttr("csr_join")) return lowerCSRJoin(innerJoinOp,adaptor.getLeft(),adaptor.getRight(),rewriter);
       auto loc = innerJoinOp->getLoc();
       bool useHash = innerJoinOp->hasAttr("useHashJoin");
@@ -1743,10 +1782,11 @@ class TopKLowering : public OpConversionPattern<relalg::TopKOp> {
 };
 class TmpLowering : public OpConversionPattern<relalg::TmpOp> {
    const RequiredColumnsMap& requiredColumns;
+   ReferenceBindings& referenceBindings;
 
    public:
-   TmpLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns)
-      : OpConversionPattern<relalg::TmpOp>(typeConverter, context), requiredColumns(requiredColumns) {}
+   TmpLowering(TypeConverter& typeConverter, MLIRContext* context, const RequiredColumnsMap& requiredColumns, ReferenceBindings& bindings)
+      : OpConversionPattern<relalg::TmpOp>(typeConverter, context), requiredColumns(requiredColumns), referenceBindings(bindings) {}
    LogicalResult matchAndRewrite(relalg::TmpOp tmpOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
       MaterializationHelper helper(requiredColumns.lookup(tmpOp), rewriter.getContext());
 
@@ -1754,8 +1794,23 @@ class TmpLowering : public OpConversionPattern<relalg::TmpOp> {
       mlir::Value vector = rewriter.create<subop::GenericCreateOp>(tmpOp->getLoc(), vectorType);
       rewriter.create<subop::MaterializeOp>(tmpOp->getLoc(), adaptor.getRel(), vector, helper.createColumnstateMapping());
       std::vector<mlir::Value> results;
+      auto id = tmpOp->getAttrOfType<mlir::IntegerAttr>("reference_source");
+      tuples::ColumnDefAttr reference;
+      if (id) {
+         reference = createColumn(subop::EntryRefType::get(getContext(), vectorType), "provenance", "row").first;
+         vector.getDefiningOp()->setAttr("reference_snapshot", id);
+         auto mapping = helper.createStateColumnMapping();
+         ReferenceBinding binding{reference, {}};
+         for (auto pair : mapping.getMapping()) binding.mapping.push_back(pair);
+         referenceBindings[referencePlanKey(tmpOp, id.getInt())] = binding;
+      }
       for (size_t i = 0; i < tmpOp.getNumResults(); i++) {
-         results.push_back(rewriter.create<subop::ScanOp>(tmpOp->getLoc(), vector, helper.createStateColumnMapping()));
+         if (id) {
+            auto refs = rewriter.create<subop::ScanRefsOp>(tmpOp.getLoc(), vector, reference);
+            auto& cm = getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+            results.push_back(rewriter.create<subop::GatherOp>(tmpOp.getLoc(), refs,
+               cm.createRef(&reference.getColumn()), helper.createStateColumnMapping()));
+         } else results.push_back(rewriter.create<subop::ScanOp>(tmpOp->getLoc(), vector, helper.createStateColumnMapping()));
       }
       rewriter.replaceOp(tmpOp, results);
       return success();
@@ -3092,6 +3147,7 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    typeConverter.addConversion([](tuples::TupleStreamType t) { return t; });
    auto* ctxt = &getContext();
 
+   ReferenceBindings referenceBindings;
    RewritePatternSet patterns(&getContext());
 
    patterns.insert<BaseTableLowering>(typeConverter, ctxt, requiredColumns);
@@ -3102,11 +3158,11 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    patterns.insert<RenamingLowering>(typeConverter, ctxt);
    patterns.insert<ProjectionAllLowering>(typeConverter, ctxt);
    patterns.insert<ProjectionDistinctLowering>(typeConverter, ctxt);
-   patterns.insert<TmpLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<TmpLowering>(typeConverter, ctxt, requiredColumns, referenceBindings);
    patterns.insert<ConstRelationLowering>(typeConverter, ctxt);
    patterns.insert<MarkJoinLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<CrossProductLowering>(typeConverter, ctxt, requiredColumns);
-   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns);
+   patterns.insert<InnerJoinNLLowering>(typeConverter, ctxt, requiredColumns, referenceBindings);
    patterns.insert<AggregationLowering>(typeConverter, ctxt);
    patterns.insert<WindowLowering>(typeConverter, ctxt, requiredColumns);
    patterns.insert<SemiJoinLowering>(typeConverter, ctxt, requiredColumns);

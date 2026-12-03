@@ -464,7 +464,10 @@ class Pushdown : public mlir::PassWrapper<Pushdown, mlir::OperationPass<mlir::fu
                        }
                        auto windowOrderCols = relalg::ColumnSet::fromArrayAttr(windowOp.getOrderBy());
                        auto computedCols = relalg::ColumnSet::fromArrayAttr(windowOp.getComputedCols());
-                       if (allColumnsAvailable && !windowOrderCols.intersects(usedAttributes) && !computedCols.intersects(usedAttributes)) {
+                       // A row predicate may change every other row's window value.
+                       // Only whole-partition predicates commute with Window.
+                       auto partitionClosure = child.getFDs().expand(relalg::ColumnSet::fromArrayAttr(windowOp.getPartitionBy()));
+                       if (allColumnsAvailable && usedAttributes.isSubsetOf(partitionClosure) && !windowOrderCols.intersects(usedAttributes) && !computedCols.intersects(usedAttributes)) {
                           topush->moveBefore(asOp.getOperation());
                           asOp.setChildren({pushdown(topush, child, columnCreatorAnalysis)});
                           return asOp;

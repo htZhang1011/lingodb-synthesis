@@ -6,6 +6,7 @@
 #include "lingodb/compiler/Dialect/RelAlg/Passes.h"
 #include "lingodb/compiler/Dialect/TupleStream/TupleStreamOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
@@ -19,6 +20,8 @@ namespace {
 using namespace lingodb::compiler::dialect;
 using Col = const tuples::Column*;
 using ColMap = std::map<Col, Col>;
+using RestrictionPairs = std::vector<std::pair<relalg::BaseTableOp,relalg::BaseTableOp>>;
+using ScanAdditions = std::vector<std::pair<relalg::BaseTableOp,mlir::NamedAttribute>>;
 struct Graph {
    std::vector<mlir::Value> leaves;
    std::vector<mlir::Region*> predicates;
@@ -59,9 +62,9 @@ Col resolve(Col c, const ColMap& m) {
    while (m.count(c) && visited.insert(c).second) c = m.at(c);
    return c;
 }
-// Deliberately reject ambiguous self aliases and unequal scan restrictions.
-// Missing projected columns are not guessed or added by this rule.
-bool matchLeaf(mlir::Value inner, mlir::Value outer, ColMap& mapping) {
+// Match physical table/column identities. Projection union and differing
+// scalar scan restrictions are staged until the complete rewrite is proven.
+bool matchLeaf(mlir::Value inner, mlir::Value outer, ColMap& mapping, ScanAdditions& additions, RestrictionPairs& restrictions) {
    ColMap ia, oa;
    auto i = unwrap(inner, ia), o = unwrap(outer, oa);
    if (!i || !o) return false;
@@ -69,10 +72,24 @@ bool matchLeaf(mlir::Value inner, mlir::Value outer, ColMap& mapping) {
    auto ob = o.getDefiningOp<relalg::BaseTableOp>();
    ColMap base;
    if (ib && ob) {
-      if (ib.getTableIdentifier() != ob.getTableIdentifier() || ib.getRestriction() != ob.getRestriction()) return false;
+      if (ib.getTableIdentifier() != ob.getTableIdentifier()) return false;
+      if(ib.getRestriction()!=ob.getRestriction()) {
+         if(i!=inner||o!=outer||!outer.hasOneUse())return false;
+         for(auto scan:{ib,ob})for(auto& filter:scan.getRestriction().filterDescription)
+            if(filter.op==lingodb::runtime::FilterOp::IN||!scan.getColumns().get(filter.columnName))return false;
+         restrictions.emplace_back(ib,ob);
+      }
       for (auto attr : ib.getColumns()) {
          auto other = ob.getColumns().get(attr.getName());
-         if (!other) return false;
+         if (!other) {
+            // Reconstruct the union of required columns, preserving physical
+            // types. Stage the projection extension until the rule succeeds.
+            if(o!=outer)return false;
+            auto& cm=outer.getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+            auto def=cm.createDef(cm.getUniqueScope("window_input"),attr.getName().str());
+            def.getColumn().type=mlir::cast<tuples::ColumnDefAttr>(attr.getValue()).getColumn().type;
+            other=def;additions.emplace_back(ob,mlir::NamedAttribute(attr.getName(),def));
+         }
          Col ic = &mlir::cast<tuples::ColumnDefAttr>(attr.getValue()).getColumn();
          Col oc = &mlir::cast<tuples::ColumnDefAttr>(other).getColumn();
          if (ic->type != oc->type) return false;
@@ -84,6 +101,7 @@ bool matchLeaf(mlir::Value inner, mlir::Value outer, ColMap& mapping) {
    auto out = mlir::dyn_cast<Operator>(outer.getDefiningOp());
    if (!in || !out) return false;
    auto outCols = out.getAvailableColumns(cache);
+   for(auto& addition:additions)outCols.insert(&mlir::cast<tuples::ColumnDefAttr>(addition.second.getValue()).getColumn());
    for (Col ic : in.getAvailableColumns(cache)) {
       Col target = resolve(resolve(ic, ia), base), found = nullptr;
       for (Col oc : outCols) if (resolve(oc, oa) == target) {
@@ -210,31 +228,37 @@ bool rewrite(mlir::Operation* root, mlir::Value candidate, const Graph& outerGra
       // turn arbitrary nullable/filtered scalar joins into inner joins.
       for (auto k : agg.getGroupByCols()) if (mlir::isa<db::NullableType>(mlir::cast<tuples::ColumnRefAttr>(k).getColumn().type)) return false;
    }
-   ColMap mapping;
+   ColMap mapping;ScanAdditions scanAdditions;RestrictionPairs restrictionPairs;
    std::set<unsigned> matched;
    std::vector<mlir::Value> shared;
    for (auto leaf : input.leaves) {
-      int found = -1; ColMap local;
+      int found = -1; ColMap local;ScanAdditions localAdditions;RestrictionPairs localRestrictions;
       for (unsigned j = 0; j < outerGraph.leaves.size(); ++j) {
          if (outerGraph.leaves[j] == candidate || matched.count(j)) continue;
-         ColMap attempt;
-         if (matchLeaf(leaf, outerGraph.leaves[j], attempt)) {
+         ColMap attempt;ScanAdditions additions;RestrictionPairs restrictions;
+         if (matchLeaf(leaf, outerGraph.leaves[j], attempt, additions, restrictions)) {
             if (found >= 0) return false;
-            found = j; local = std::move(attempt);
+            found = j; local = std::move(attempt);localAdditions=std::move(additions);localRestrictions=std::move(restrictions);
          }
       }
       if (found < 0) return false;
       matched.insert(found); shared.push_back(outerGraph.leaves[found]);
-      mapping.insert(local.begin(), local.end());
+      mapping.insert(local.begin(), local.end());scanAdditions.insert(scanAdditions.end(),localAdditions.begin(),localAdditions.end());restrictionPairs.insert(restrictionPairs.end(),localRestrictions.begin(),localRestrictions.end());
    }
    auto allPredicates = predicates(outerGraph);
    std::set<std::string> outerPredicates;
    for (auto v : allPredicates) outerPredicates.insert(expression(v, {}));
    std::set<std::string> inputPredicates;
+   std::vector<mlir::Value> aggregateOnly;
    for (auto v : predicates(input)) {
       auto signature = expression(v, mapping);
-      if (!outerPredicates.count(signature)) return false;
-      inputPredicates.insert(signature);
+      if (!outerPredicates.count(signature)) aggregateOnly.push_back(v);
+      else inputPredicates.insert(signature);
+   }
+   if (!aggregateOnly.empty()||!restrictionPairs.empty()) if (const char* enabled=std::getenv("LINGODB_WINDOW_PREDICATES");enabled&&llvm::StringRef(enabled)=="0") return false;
+   if (single && (!aggregateOnly.empty()||!restrictionPairs.empty())) {
+      if(single.getMapping().empty())return false;
+      for(auto attr:single.getMapping())if(!mlir::isa<db::NullableType>(mlir::cast<tuples::ColumnDefAttr>(attr).getColumn().type))return false;
    }
    // All partition keys must be equated to the corresponding outer row key.
    // Keep the actual equality in the output: SQL NULL = NULL must still fail.
@@ -285,56 +309,72 @@ bool rewrite(mlir::Operation* root, mlir::Value candidate, const Graph& outerGra
 
    auto& cm = root->getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
    mlir::OpBuilder b(root);
-   auto source = product(b, root->getLoc(), shared);
-   for (auto* p : input.predicates) source = select(b, source, *p, mapping, cm);
-   auto keys = mlir::cast<mlir::ArrayAttr>(remapAttr(agg.getGroupByCols(), mapping, cm));
-   // Restrict whole partitions to demanded keys, never filter rows within one
-   // partition. A semijoin preserves multiplicities even for a duplicate driver.
-   if (!keys.empty()) for (unsigned j = 0; j < outerGraph.leaves.size(); ++j) {
-      if (matched.count(j) || outerGraph.leaves[j] == candidate) continue;
-      auto driver = outerGraph.leaves[j];
-      auto op = mlir::dyn_cast<Operator>(driver.getDefiningOp());
-      if (!op) continue;
-      relalg::AvailabilityCache cache; auto cols = op.getAvailableColumns(cache);
-      std::vector<Col> demand;
-      for (auto k : keys) {
-         Col key = &mlir::cast<tuples::ColumnRefAttr>(k).getColumn(), found = nullptr;
-         for (Col c : cols) if (resolve(key, eq) == resolve(c, eq)) { found = c; break; }
-         if (!found) break;
-         demand.push_back(found);
+   for(auto& addition:scanAdditions){auto attrs=llvm::to_vector(addition.first.getColumns());attrs.push_back(addition.second);addition.first.setColumnsAttr(b.getDictionaryAttr(attrs));}
+   // Decode differing scan restrictions only after a complete rewrite proof.
+   // The shared scan keeps all contributors/candidates. Original outer filters
+   // are output predicates; original inner filters become aggregate masks.
+   for(auto [inner,outer]:restrictionPairs) {
+      for(auto scan:{inner,outer}) {
+         for(auto filter:scan.getRestriction().filterDescription) {
+            auto sel=b.create<relalg::SelectionOp>(root->getLoc(),outer.getResult().getType(),outer.getResult());
+            auto* block=new mlir::Block;sel.getPredicate().push_back(block);auto tuple=block->addArgument(tuples::TupleType::get(b.getContext()),root->getLoc());
+            mlir::OpBuilder body(block,block->end());auto def=mlir::cast<tuples::ColumnDefAttr>(scan.getColumns().get(filter.columnName));
+            auto ref=cm.createRef(&def.getColumn());auto value=body.create<tuples::GetColumnOp>(root->getLoc(),def.getColumn().type,ref,tuple);
+            mlir::Value condition;
+            if(filter.op==lingodb::runtime::FilterOp::NOTNULL) {
+               if(mlir::isa<db::NullableType>(value.getType()))condition=body.create<db::NotOp>(root->getLoc(),body.create<db::IsNullOp>(root->getLoc(),value));
+               else condition=body.create<db::ConstantOp>(root->getLoc(),body.getI1Type(),body.getBoolAttr(true));
+            }else {
+               auto type=value.getType();if(auto n=mlir::dyn_cast<db::NullableType>(type))type=n.getType();mlir::Attribute constant;
+               if(auto v=std::get_if<int64_t>(&filter.value))constant=body.getI64IntegerAttr(*v);
+               else if(auto v=std::get_if<double>(&filter.value))constant=body.getF64FloatAttr(*v);
+               else constant=body.getStringAttr(std::get<std::string>(filter.value));
+               auto c=body.create<db::ConstantOp>(root->getLoc(),type,constant);
+               using F=lingodb::runtime::FilterOp;db::DBCmpPredicate predicate;
+               switch(filter.op){case F::EQ:predicate=db::DBCmpPredicate::eq;break;case F::NEQ:predicate=db::DBCmpPredicate::neq;break;case F::LT:predicate=db::DBCmpPredicate::lt;break;case F::LTE:predicate=db::DBCmpPredicate::lte;break;case F::GT:predicate=db::DBCmpPredicate::gt;break;default:predicate=db::DBCmpPredicate::gte;break;}
+               condition=body.create<db::CmpOp>(root->getLoc(),predicate,value,c);
+            }
+            body.create<tuples::ReturnOp>(root->getLoc(),condition);
+            if(scan==inner)aggregateOnly.push_back(condition);else allPredicates.push_back(condition);
+         }
       }
-      if (demand.size() != keys.size()) continue;
-      for (auto predicate : allPredicates) {
-         relalg::ColumnSet used;
-         std::function<void(mlir::Value)> visit = [&](mlir::Value v) {
-            if (auto c = column(v)) { used.insert(c); return; }
-            if (auto* def = v.getDefiningOp()) for (auto arg : def->getOperands()) visit(arg);
-         };
-         visit(predicate);
-         if (!used.empty() && used.isSubsetOf(cols)) driver = selectTerm(b, driver, predicate, {}, cm);
-      }
-      auto semi = b.create<relalg::SemiJoinOp>(root->getLoc(), source.getType(), source, driver);
-      auto* block = new mlir::Block(); semi.getPredicate().push_back(block);
-      auto tuple = block->addArgument(tuples::TupleType::get(b.getContext()), root->getLoc());
-      mlir::OpBuilder body(b.getContext()); body.setInsertionPointToStart(block);
-      std::vector<mlir::Value> conditions;
-      for (unsigned k = 0; k < keys.size(); ++k) {
-         auto ref = mlir::cast<tuples::ColumnRefAttr>(keys[k]);
-         auto left = body.create<tuples::GetColumnOp>(root->getLoc(), ref.getColumn().type, ref, tuple);
-         auto right = body.create<tuples::GetColumnOp>(root->getLoc(), demand[k]->type, cm.createRef(demand[k]), tuple);
-         conditions.push_back(body.create<db::CmpOp>(root->getLoc(), db::DBCmpPredicate::eq, left, right));
-      }
-      auto condition = body.create<db::AndOp>(root->getLoc(), conditions);
-      body.create<tuples::ReturnOp>(root->getLoc(), condition.getResult());
-      semi->setAttr("aggregate_filter_demand", b.getUnitAttr());
-      source = semi.getResult(); break;
+      outer.getProperties<>().restriction.filterDescription.clear();
    }
+   auto source = product(b, root->getLoc(), shared);
+   for (auto p : predicates(input)) if (inputPredicates.count(expression(p, mapping))) source = selectTerm(b, source, p, mapping, cm);
+   auto keys = mlir::cast<mlir::ArrayAttr>(remapAttr(agg.getGroupByCols(), mapping, cm));
    auto win = b.create<relalg::WindowOp>(root->getLoc(), source.getType(), source, keys, b.getArrayAttr({}), agg.getComputedCols(), std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max());
    mlir::IRMapping ir;
    agg.getAggrFunc().cloneInto(&win.getAggrFunc(), ir);
    remapRegion(win.getAggrFunc(), mapping, cm);
-   win->setAttr("aggregate_filter", b.getStringAttr("exact-input-v1"));
+   win->setAttr("aggregate_filter", b.getStringAttr(aggregateOnly.empty() ? "exact-input-v1" : "conditional-input-v2"));
+   tuples::ColumnRefAttr existsRef;
+   if (!aggregateOnly.empty()) {
+      mlir::OpBuilder body(&win.getAggrFunc().front(),win.getAggrFunc().front().begin());
+      mlir::Value filtered=win.getAggrFunc().front().getArgument(0);
+      for(auto predicate:aggregateOnly) filtered=selectTerm(body,filtered,predicate,mapping,cm);
+         for(auto& op:win.getAggrFunc().front()) {
+         if(auto fn=mlir::dyn_cast<relalg::AggrFuncOp>(op)) fn->setOperand(0,filtered);
+         if(auto fn=mlir::dyn_cast<relalg::CountRowsOp>(op)) fn->setOperand(0,filtered);
+      }
+      // A grouped INNER join eliminates missing groups, whereas Window retains
+      // their outer rows. Count qualifying rows, not non-NULL aggregate values.
+      if(!keys.empty()) {
+         auto def=cm.createDef(cm.getUniqueScope("window"),"contributors");def.getColumn().type=body.getI64Type();existsRef=cm.createRef(&def.getColumn());
+         auto defs=llvm::to_vector(win.getComputedCols());defs.push_back(def);win.setComputedColsAttr(body.getArrayAttr(defs));
+         auto* end=win.getAggrFunc().front().getTerminator();body.setInsertionPoint(end);
+         auto count=body.create<relalg::CountRowsOp>(root->getLoc(),body.getI64Type(),filtered);
+         auto vals=llvm::to_vector(end->getOperands());vals.push_back(count);end->setOperands(vals);
+      }
+   }
    mlir::Value stream = win.getResult();
+   if(existsRef && !single) {
+      auto sel=b.create<relalg::SelectionOp>(root->getLoc(),stream.getType(),stream);
+      auto* block=new mlir::Block;sel.getPredicate().push_back(block);auto tuple=block->addArgument(tuples::TupleType::get(b.getContext()),root->getLoc());
+      mlir::OpBuilder body(block,block->end());auto n=body.create<tuples::GetColumnOp>(root->getLoc(),body.getI64Type(),existsRef,tuple);
+      auto z=body.create<db::ConstantOp>(root->getLoc(),body.getI64Type(),body.getI64IntegerAttr(0));
+      body.create<tuples::ReturnOp>(root->getLoc(),body.create<db::CmpOp>(root->getLoc(),db::DBCmpPredicate::gt,n,z).getResult());stream=sel;
+   }
    // Preserve the aggregate branch's key identities for all existing consumers.
    if (!agg.getGroupByCols().empty()) {
       std::vector<mlir::Attribute> defs;
@@ -362,7 +402,20 @@ bool rewrite(mlir::Operation* root, mlir::Value candidate, const Graph& outerGra
       for (auto a : single.getMapping()) {
          auto refs = mlir::cast<mlir::ArrayAttr>(mlir::cast<tuples::ColumnDefAttr>(a).getFromExisting());
          auto ref = mlir::cast<tuples::ColumnRefAttr>(refs[0]);
-         values.push_back(body.create<tuples::GetColumnOp>(root->getLoc(), ref.getColumn().type, ref, tuple));
+         mlir::Value value=body.create<tuples::GetColumnOp>(root->getLoc(), ref.getColumn().type, ref, tuple);
+         if(existsRef) {
+            // A SingleJoin with no matching grouped aggregate yields NULL for
+            // every mapped RHS column, even when a post-aggregate expression
+            // could produce a value from the empty aggregate state.
+            auto count=body.create<tuples::GetColumnOp>(root->getLoc(),body.getI64Type(),existsRef,tuple);
+            auto zero=body.create<db::ConstantOp>(root->getLoc(),body.getI64Type(),body.getI64IntegerAttr(0));
+            auto empty=body.create<db::CmpOp>(root->getLoc(),db::DBCmpPredicate::eq,count,zero);
+            auto isNull=body.create<db::IsNullOp>(root->getLoc(),value);
+            auto maskedNull=body.create<db::OrOp>(root->getLoc(),mlir::ValueRange{empty,isNull});
+            auto type=mlir::cast<db::NullableType>(value.getType());auto raw=body.create<db::NullableGetVal>(root->getLoc(),type.getType(),value);
+            value=body.create<db::AsNullableOp>(root->getLoc(),type,raw,maskedNull);
+         }
+         values.push_back(value);
       }
       body.create<tuples::ReturnOp>(root->getLoc(), values); stream = alias.getResult();
    }
@@ -410,5 +463,7 @@ class AggregateFilterPass : public mlir::PassWrapper<AggregateFilterPass, mlir::
       if (count) llvm::errs() << "AGGREGATE_FILTER rewrites=" << count << "\n";
    }
 };
+#include "WindowPredicates.inc"
 } // namespace
+std::unique_ptr<mlir::Pass> relalg::createWindowPredicatesPass() { return std::make_unique<WindowPredicatesPass>(); }
 std::unique_ptr<mlir::Pass> relalg::createAggregateFilterPass() { return std::make_unique<AggregateFilterPass>(); }

@@ -22,6 +22,7 @@ std::unique_ptr<mlir::Pass> createUnnestingPass();
 std::unique_ptr<mlir::Pass> createPushdownPass();
 std::unique_ptr<mlir::Pass> createOptimizeJoinOrderPass();
 std::unique_ptr<mlir::Pass> createAggregateFilterPass();
+std::unique_ptr<mlir::Pass> createWindowPredicatesPass();
 std::unique_ptr<mlir::Pass> createCombinePredicatesPass();
 std::unique_ptr<mlir::Pass> createOptimizeImplementationsPass();
 std::unique_ptr<mlir::Pass> createCommonSubtreeEliminationPass();

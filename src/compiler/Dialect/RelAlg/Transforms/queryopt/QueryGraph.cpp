@@ -3,6 +3,7 @@
 #include "lingodb/compiler/mlir-support/eval.h"
 #include "lingodb/compiler/mlir-support/parsing.h"
 
+#include <algorithm>
 #include <iostream>
 
 #include <arrow/record_batch.h>
@@ -336,28 +337,47 @@ void annotateBaseTable(relalg::BaseTableOp baseTableOp) {
       baseTableOp->setAttr("rows", mlir::FloatAttr::get(mlir::Float64Type::get(baseTableOp.getContext()), filteredRows));
    }
 }
-ColumnSet QueryGraph::getPKey(QueryGraph::Node& n) {
-   if (!n.op) return {};
-   if (auto baseTableOp = mlir::dyn_cast_or_null<BaseTableOp>(n.op.getOperation())) {
-      auto meta = mlir::dyn_cast_or_null<TableMetaDataAttr>(baseTableOp->getAttr("meta"));
-      if (meta) {
-         ColumnSet attributes;
-         std::unordered_map<std::string, const tuples::Column*> mapping;
-         for (auto c : baseTableOp.getColumns()) {
-            mapping[c.getName().str()] = &mlir::cast<tuples::ColumnDefAttr>(c.getValue()).getColumn();
+std::vector<ColumnSet> QueryGraph::getUniqueKeys(QueryGraph::Node& n) {
+   std::vector<ColumnSet> keys;
+   if (!n.op) return keys;
+   auto base = mlir::dyn_cast<BaseTableOp>(n.op.getOperation());
+   if (!base) return keys;
+   std::unordered_map<std::string, const tuples::Column*> columns;
+   for (auto c : base.getColumns())
+      columns[c.getName().str()] = &mlir::cast<tuples::ColumnDefAttr>(c.getValue()).getColumn();
+   auto add = [&](const std::vector<std::string>& names) {
+      // No PK is not the empty unique key. A projected composite key must
+      // retain every component; never manufacture a partial / nullptr key.
+      if (names.empty()) return;
+      ColumnSet key;
+      for (const auto& name : names) {
+         auto it = columns.find(name);
+         if (it == columns.end()) return;
+         key.insert(it->second);
+      }
+      for (const auto& prior : keys)
+         if (prior.isSubsetOf(key) && key.isSubsetOf(prior)) return;
+      keys.push_back(key);
+   };
+   if (auto meta = base->getAttrOfType<TableMetaDataAttr>("meta"); meta && meta.getMeta())
+      add(meta.getMeta()->getPrimaryKey());
+   // These certificates are attached only after DataProperties validation.
+   // They have the same estimation semantics as a catalog unique key.
+   if (auto verified = base->getAttrOfType<mlir::ArrayAttr>("verified_unique_keys")) {
+      for (auto attr : verified) {
+         auto array = mlir::dyn_cast<mlir::ArrayAttr>(attr);
+         if (!array || array.empty()) continue;
+         std::vector<std::string> names;
+         bool valid = true;
+         for (auto name : array) {
+            auto str = mlir::dyn_cast<mlir::StringAttr>(name);
+            if (!str) { valid = false; break; }
+            names.push_back(str.getValue().str());
          }
-         for (auto c : meta.getMeta()->getPrimaryKey()) {
-            if (mapping.contains(c)) {
-               attributes.insert(mapping.at(c));
-            } else {
-               attributes.insert(nullptr);
-            }
-         }
-         return attributes;
+         if (valid) add(names);
       }
    }
-
-   return {};
+   return keys;
 }
 
 void QueryGraph::estimate() {
@@ -371,12 +391,14 @@ void QueryGraph::estimate() {
          for (auto pred : node.additionalPredicates) {
             addPredicates(predicates, pred, availableLeft, availableRight);
          }
-         ColumnSet pkey = getPKey(node);
          ColumnSet predicatesLeft;
-         for (auto predicate : predicates) {
-            predicatesLeft.insert(predicate.left);
+         for (const auto& predicate : predicates) {
+            if (predicate.isEq && predicate.leftKeySafe) predicatesLeft.insert(predicate.left);
          }
-         bool pKeyIncluded = !pkey.empty() && pkey.isSubsetOf(predicatesLeft);
+         auto uniqueKeys = getUniqueKeys(node);
+         bool pKeyIncluded = llvm::any_of(uniqueKeys, [&](const ColumnSet& key) {
+            return !key.empty() && key.isSubsetOf(predicatesLeft);
+         });
          if (pKeyIncluded) {
             node.selectivity = 1 / node.rows;
          } else {
@@ -420,52 +442,49 @@ double QueryGraph::estimateSelectivity(Operator op, NodeSet left, NodeSet right)
    auto availableRight = getAttributesForNodeSet(right);
    std::vector<Predicate> predicates;
    addPredicates(predicates, op, availableLeft, availableRight);
+   struct KeyConstraint {
+      double rows;
+      std::vector<size_t> predicates;
+   };
+   std::vector<KeyConstraint> constraints;
+   auto collect = [&](NodeSet side, bool isLeft) {
+      iterateNodes(side, [&](Node& node) {
+         if (!node.op || !mlir::isa<BaseTableOp>(node.op.getOperation())) return;
+         for (const auto& key : getUniqueKeys(node)) {
+            if (key.empty()) continue;
+            ColumnSet covered;
+            std::vector<size_t> indices;
+            for (size_t i = 0; i < predicates.size(); ++i) {
+               const auto& p = predicates[i];
+               const auto& columns = isLeft ? p.left : p.right;
+               if (p.isEq && (isLeft ? p.leftKeySafe : p.rightKeySafe) && columns.intersects(key)) {
+                  covered.insert(columns);
+                  indices.push_back(i);
+               }
+            }
+            if (key.isSubsetOf(covered))
+               constraints.push_back({std::max(1.0, node.rows), std::move(indices)});
+         }
+      });
+   };
+   collect(left, true);
+   collect(right, false);
+   // One equality must not be discounted once for each endpoint. For a
+   // unique-to-unique equality use 1/max(N_left,N_right), not 1/(N_left*N_right).
+   // Process the strongest complete-key constraint first; do not multiply
+   // overlapping key proofs (including alternate and composite unique keys).
+   std::stable_sort(constraints.begin(), constraints.end(), [](const auto& a, const auto& b) {
+      return a.rows > b.rows;
+   });
+   std::vector<bool> consumed(predicates.size(), false);
    double selectivity = 1.0;
-   std::vector<std::pair<double, ColumnSet>> pkeysLeft;
-   std::vector<std::pair<double, ColumnSet>> pkeysRight;
-   iterateNodes(left, [&](auto node) {
-      if (node.op) {
-         if (auto baseTableOp = mlir::dyn_cast_or_null<BaseTableOp>(node.op.getOperation())) {
-            pkeysLeft.push_back({node.rows, getPKey(node)});
-         }
-      }
-   });
-   iterateNodes(right, [&](auto node) {
-      if (node.op) {
-         if (auto baseTableOp = mlir::dyn_cast_or_null<BaseTableOp>(node.op.getOperation())) {
-            pkeysRight.push_back({node.rows, getPKey(node)});
-         }
-      }
-   });
-
-   ColumnSet predicatesLeft;
-   ColumnSet predicatesRight;
-   for (auto predicate : predicates) {
-      predicatesLeft.insert(predicate.left);
-      predicatesRight.insert(predicate.right);
+   for (const auto& constraint : constraints) {
+      if (llvm::any_of(constraint.predicates, [&](size_t i) { return consumed[i]; })) continue;
+      selectivity /= constraint.rows;
+      for (auto i : constraint.predicates) consumed[i] = true;
    }
-   for (auto p : pkeysLeft) {
-      auto [rows, pkey] = p;
-      if (pkey.isSubsetOf(predicatesLeft)) {
-         selectivity *= 1 / rows;
-         predicatesLeft.remove(pkey);
-      }
-   }
-   for (auto p : pkeysRight) {
-      auto [rows, pkey] = p;
-      if (pkey.isSubsetOf(predicatesRight)) {
-         selectivity *= 1 / rows;
-         predicatesRight.remove(pkey);
-      }
-   }
-   for (auto predicate : predicates) {
-      if (predicate.left.isSubsetOf(predicatesLeft) && predicate.right.isSubsetOf(predicatesRight)) {
-         if (predicate.isEq) {
-            selectivity *= 0.1;
-         } else {
-            selectivity *= 0.25;
-         }
-      }
+   for (size_t i = 0; i < predicates.size(); ++i) {
+      if (!consumed[i]) selectivity *= predicates[i].isEq ? 0.1 : 0.25;
    }
    return selectivity;
 }

@@ -296,11 +296,28 @@ class QueryGraph {
    struct Predicate {
       lingodb::compiler::dialect::relalg::ColumnSet left, right;
       bool isEq;
-      Predicate(dialect::relalg::ColumnSet left, lingodb::compiler::dialect::relalg::ColumnSet right, bool isEq) : left(left), right(right), isEq(isEq) {}
+      bool leftKeySafe, rightKeySafe;
+      Predicate(dialect::relalg::ColumnSet left, lingodb::compiler::dialect::relalg::ColumnSet right, bool isEq,
+                bool leftKeySafe = false, bool rightKeySafe = false)
+         : left(left), right(right), isEq(isEq), leftKeySafe(leftKeySafe), rightKeySafe(rightKeySafe) {}
    };
    std::vector<Predicate> analyzePred(mlir::Block* block, lingodb::compiler::dialect::relalg::ColumnSet availableLeft, lingodb::compiler::dialect::relalg::ColumnSet availableRight) {
       llvm::DenseMap<mlir::Value, lingodb::compiler::dialect::relalg::ColumnSet> required;
       std::vector<Predicate> predicates;
+      // Column dependencies alone do not prove uniqueness: key % 2 and
+      // narrowing casts are not injective. Accept identity / integer widening.
+      auto preservesKey = [](mlir::Value value) {
+         while (auto cast = value.getDefiningOp<db::CastOp>()) {
+            auto from = cast.getVal().getType(), to = cast.getType();
+            if (from != to) {
+               auto a = mlir::dyn_cast<mlir::IntegerType>(from);
+               auto b = mlir::dyn_cast<mlir::IntegerType>(to);
+               if (!a || !b || a.getSignedness() != b.getSignedness() || a.getWidth() >= b.getWidth()) return false;
+            }
+            value = cast.getVal();
+         }
+         return bool(value.getDefiningOp<tuples::GetColumnOp>());
+      };
       block->walk([&](mlir::Operation* op) {
          if (auto getAttr = mlir::dyn_cast_or_null<lingodb::compiler::dialect::tuples::GetColumnOp>(op)) {
             required.insert({getAttr.getResult(), lingodb::compiler::dialect::relalg::ColumnSet::from(getAttr.getAttr())});
@@ -310,9 +327,9 @@ class QueryGraph {
                auto rightAttributes = required[cmpOp.getRight()];
                if (leftAttributes.empty() || rightAttributes.empty()) return;
                if (leftAttributes.isSubsetOf(availableLeft) && rightAttributes.isSubsetOf(availableRight)) {
-                  predicates.push_back(Predicate(leftAttributes, rightAttributes, true));
+                  predicates.push_back(Predicate(leftAttributes, rightAttributes, true, preservesKey(cmpOp.getLeft()), preservesKey(cmpOp.getRight())));
                } else if (leftAttributes.isSubsetOf(availableRight) && rightAttributes.isSubsetOf(availableLeft)) {
-                  predicates.push_back(Predicate(rightAttributes, leftAttributes, true));
+                  predicates.push_back(Predicate(rightAttributes, leftAttributes, true, preservesKey(cmpOp.getRight()), preservesKey(cmpOp.getLeft())));
                }
             } else {
                auto leftAttributes = required[cmpOp.getLeft()];
@@ -350,7 +367,7 @@ class QueryGraph {
          predicates.insert(predicates.end(), newPredicates.begin(), newPredicates.end());
       }
    }
-   ColumnSet getPKey(dialect::relalg::QueryGraph::Node& n);
+   std::vector<ColumnSet> getUniqueKeys(dialect::relalg::QueryGraph::Node& n);
    double estimateSelectivity(Operator op, NodeSet left, NodeSet right);
    void estimate();
    double calculateSelectivity(SelectionEdge& edge, NodeSet left, NodeSet right);

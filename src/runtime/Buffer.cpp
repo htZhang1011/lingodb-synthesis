@@ -2,6 +2,7 @@
 #include "lingodb/scheduler/Tasks.h"
 #include "lingodb/utility/Tracer.h"
 #include <iostream>
+#include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
 namespace {
@@ -134,6 +135,36 @@ class FlexibleBufferIteratorTask : public lingodb::scheduler::TaskWithImplicitCo
    }
 };
 
+// Reuse scheduler worker affinity for already materialized parallel buffers.
+// Buffer allocation boundaries must not decide how many workers can execute.
+class StaticFlexibleBufferTask : public lingodb::scheduler::TaskWithImplicitContext {
+   const std::vector<lingodb::runtime::Buffer>& buffers;
+   size_t typeSize,total=0,participants=0;
+   std::vector<size_t> offsets;
+   std::function<void(lingodb::runtime::Buffer)> callback;
+   std::atomic<uint64_t> claimed{0};uint64_t expected=0;
+ public:
+   StaticFlexibleBufferTask(const std::vector<lingodb::runtime::Buffer>& b,size_t size,std::function<void(lingodb::runtime::Buffer)> cb):buffers(b),typeSize(size),callback(std::move(cb)) {
+      for(auto& chunk:buffers){offsets.push_back(total);total+=chunk.numElements;}
+      participants=std::min(total,lingodb::scheduler::getNumWorkers());
+      expected=participants==64?~uint64_t(0):((uint64_t(1)<<participants)-1);
+   }
+   bool canRunOn(size_t worker) const override{return !participants||(worker<participants&&!(claimed.load(std::memory_order_acquire)&(uint64_t(1)<<worker)));}
+   bool allocateWork() override {
+      if(!participants){workExhausted.store(true);return false;}
+      auto worker=lingodb::scheduler::currentWorkerId();if(worker>=participants)return false;
+      uint64_t bit=uint64_t(1)<<worker,previous=claimed.fetch_or(bit);
+      if(previous&bit)return false;if((previous|bit)==expected)workExhausted.store(true);return true;
+   }
+   void performWork() override {
+      auto worker=lingodb::scheduler::currentWorkerId();auto low=total*worker/participants,high=total*(worker+1)/participants;
+      for(size_t i=0;i<buffers.size();++i) {
+         auto begin=std::max(low,offsets[i]),end=std::min(high,offsets[i]+buffers[i].numElements);
+         if(begin<end)callback({end-begin,buffers[i].ptr+(begin-offsets[i])*std::max(size_t(1),typeSize)});
+      }
+   }
+};
+
 class BufferIteratorTask : public lingodb::scheduler::TaskWithImplicitContext {
    lingodb::runtime::Buffer& buffer;
    size_t bufferLen;
@@ -186,7 +217,29 @@ void lingodb::runtime::BufferIterator::destroy(lingodb::runtime::BufferIterator*
    delete iterator;
 }
 void lingodb::runtime::FlexibleBuffer::iterateBuffersParallel(const std::function<void(Buffer)>& fn) {
-   lingodb::scheduler::awaitChildTask(std::make_unique<FlexibleBufferIteratorTask>(buffers, typeSize, fn));
+   const char* fixed=std::getenv("LINGODB_STATIC_BUFFER_SCAN");
+   const bool fixedWorkers=fixed&&std::string_view(fixed)=="1"&&scheduler::getNumWorkers()<=64;
+   auto execute=[&](const std::function<void(Buffer)>& callback) {
+      if(fixedWorkers)scheduler::awaitChildTask(std::make_unique<StaticFlexibleBufferTask>(buffers,typeSize,callback));
+      else scheduler::awaitChildTask(std::make_unique<FlexibleBufferIteratorTask>(buffers,typeSize,callback));
+   };
+   // Opt-in worker-count verification only; the hot benchmark keeps this off.
+   const char* verify=std::getenv("LINGODB_VERIFY_BUFFER_WORKERS");
+   if(!verify || std::string_view(verify)!="1") {
+      execute(fn);
+      return;
+   }
+   std::atomic<uint64_t> mask{0},rows{0},chunks{0};
+   auto checked=[&](Buffer chunk) {
+      if(chunk.numElements) {
+         auto worker=lingodb::scheduler::currentWorkerId();
+         if(worker<64)mask.fetch_or(uint64_t(1)<<worker,std::memory_order_relaxed);
+         rows.fetch_add(chunk.numElements,std::memory_order_relaxed);chunks.fetch_add(1,std::memory_order_relaxed);
+      }
+      fn(chunk);
+   };
+   execute(checked);
+   std::cerr<<"BUFFER_VERIFY rows="<<rows.load()<<" element_bytes="<<typeSize<<" chunks="<<chunks.load()<<" worker_mask="<<mask.load()<<"\n";
 }
 class FlexibleBufferIterator : public lingodb::runtime::BufferIterator {
    lingodb::runtime::FlexibleBuffer& flexibleBuffer;

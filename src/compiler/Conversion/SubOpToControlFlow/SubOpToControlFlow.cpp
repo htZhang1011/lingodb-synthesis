@@ -4234,6 +4234,7 @@ namespace {
 #include "CSRLowering.inc"
 #include "RowLocatorLowering.inc"
 #include "KeyedAccessLowering.inc"
+#include "ExtremumRowsLowering.inc"
 
 #include "DenseLowering.inc"
 PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* ctxt) {
@@ -4280,6 +4281,10 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    patterns.insertPattern<HashMultiMapScatterOp>(typeConverter, ctxt);
 
    // Read-only CSR
+   patterns.insertPattern<CreateExtremumRowsLowering>(typeConverter, ctxt);
+   patterns.insertPattern<MaterializeExtremumRowsLowering>(typeConverter, ctxt);
+   patterns.insertPattern<ScanExtremumRowsLowering>(typeConverter, ctxt);
+   patterns.insertPattern<LookupExtremumRowsLowering>(typeConverter, ctxt);
    patterns.insertPattern<CreateDenseKeyedLowering>(typeConverter, ctxt);
    patterns.insertPattern<InsertDenseKeyedLowering>(typeConverter, ctxt);
    patterns.insertPattern<LookupDenseKeyedLowering>(typeConverter, ctxt);
@@ -4399,6 +4404,7 @@ void handleExecutionStepCPU(PatternList& patternList, subop::ExecutionStepOp ste
 
 void SubOpToControlFlowLoweringPass::runOnOperation() {
    auto module = getOperation();
+   if (mlir::failed(verifyExtremumRowsSubOps(module))) { signalPassFailure(); return; }
    if (mlir::failed(verifyDenseSubOps(module))) { signalPassFailure(); return; }
    if (mlir::failed(verifyDenseKeyedSubOps(module)) || mlir::failed(verifyRowLocatorSubOps(module)) || mlir::failed(verifyCSRSubOps(module))) { signalPassFailure(); return; }
    getContext().getLoadedDialect<util::UtilDialect>()->getFunctionHelper().setParentModule(module);
@@ -4467,6 +4473,7 @@ void SubOpToControlFlowLoweringPass::runOnOperation() {
    typeConverter.addConversion([&](subop::ExternalHashIndexType t) -> Type {
       return util::RefType::get(t.getContext(), mlir::IntegerType::get(ctxt, 8));
    });
+   typeConverter.addConversion([&](subop::ExtremumRowsType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
    typeConverter.addConversion([&](subop::DenseKeyedType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
    typeConverter.addConversion([&](subop::RowLocatorType t) -> Type {return util::RefType::get(mlir::IntegerType::get(ctxt,8));});
    typeConverter.addConversion([&](subop::ExternalCSRIndexType t) -> Type {

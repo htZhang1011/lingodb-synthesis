@@ -54,6 +54,21 @@ struct IdentityPath {
          if (!nested->hasAttr("csr_window") || !trace(nested.getInputs()[0], source) ||
              !pair(nested->getAttrOfType<mlir::ArrayAttr>("csr_left_key"),
                    nested->getAttrOfType<mlir::ArrayAttr>("csr_right_key"))) return false;
+         // Fusing the extremum filter moves direct key aliases into the
+         // semantic region. Preserve the same identity proof across that move.
+         if(nested->hasAttr("csr_extremum")) {
+            bool afterWindow=false;
+            for(auto& node:nested.getNestedFn().front()) {
+               if(mlir::isa<relalg::WindowOp>(node)){afterWindow=true;continue;}
+               if(!afterWindow)continue;
+               if(auto map=mlir::dyn_cast<relalg::MapOp>(node)) {
+                  auto values=map.getPredicate().front().getTerminator()->getOperands();
+                  for(auto [attr,val]:llvm::zip(map.getComputedCols(),values))
+                     if(auto get=val.getDefiningOp<tuples::GetColumnOp>())
+                        equal(&mlir::cast<tuples::ColumnDefAttr>(attr).getColumn(),&get.getAttr().getColumn());
+               }
+            }
+         }
       } else if (auto group = mlir::dyn_cast<relalg::GroupJoinOp>(op)) {
          if (!group->hasAttr("csr_manifest") || group.getBehavior() != relalg::GroupJoinBehavior::inner ||
              !trace(group.getLeft(), source) || !pair(group.getLeftCols(), group.getRightCols())) return false;

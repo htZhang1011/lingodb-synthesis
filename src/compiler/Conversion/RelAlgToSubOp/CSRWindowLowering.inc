@@ -2,6 +2,8 @@
 // materialization, hash partitioning, or aggregate-state merge across workers.
 static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange inputs,relalg::ColumnSet required,KeyedAccessBindings& keyedBindings,mlir::ConversionPatternRewriter& rewriter) {
    auto loc=op.getLoc();auto* ctx=rewriter.getContext();auto left=inputs[0],right=inputs[1];
+   auto extreme=op->getAttrOfType<mlir::StringAttr>("csr_extremum");
+   auto score=op->getAttrOfType<tuples::ColumnRefAttr>("csr_extremum_score");
    relalg::WindowOp win;for(auto& node:op.getNestedFn().front())if(auto w=mlir::dyn_cast<relalg::WindowOp>(node))win=w;
    if(!win)return op.emitError("CSR Window semantic body is missing");
    WindowLowering::AnalyzedWindow analyzed;WindowLowering::analyze(win,analyzed);
@@ -45,14 +47,33 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
       MemberCollector members;DefMappingCollector stateMapping;std::vector<mlir::Attribute> names;
       for(auto& fn:functions){auto m=createMember(ctx,"window_aggr",fn->getStateType());members.push_back(m);names.push_back(subop::MemberAttr::get(ctx,m));stateMapping.push_back({m,fn->getDestAttribute()});}
       auto stateType=subop::SimpleStateType::get(ctx,createStateMembersAttr(ctx,members));
-      auto state=rewriter.create<subop::CreateSimpleStateOp>(loc,stateType);state.getInitFn().push_back(createAggrFuncInitialValueBlock(loc,rewriter,functions));
+      mlir::Value state,buffer;
+      if(!extreme) {
+         auto created=rewriter.create<subop::CreateSimpleStateOp>(loc,stateType);
+         created.getInitFn().push_back(createAggrFuncInitialValueBlock(loc,rewriter,functions));state=created;
+      }
       // Aggregate inputs are consumed in the first pass; only downstream
       // input columns cross the candidate buffer. CSR equality lets the outer
       // tuple supply the inner key after the partition has been evaluated.
-      auto columns=required; columns.remove(win.getCreatedColumns());
-      columns.remove(relalg::ColumnSet::from(rightKey));
-      MaterializationHelper payload(columns,ctx);auto bufferType=subop::BufferType::get(ctx,payload.createStateMembersAttr());
-      auto buffer=rewriter.create<subop::GenericCreateOp>(loc,bufferType);buffer->setAttr("initial_capacity",rewriter.getI64IntegerAttr(4));
+      auto columns=required;
+      llvm::SmallVector<mlir::Operation*> following;
+      bool pastWindow=false;
+      for(auto& node:op.getNestedFn().front()) {
+         if(&node==win.getOperation()){pastWindow=true;continue;}
+         if(pastWindow&&!mlir::isa<tuples::ReturnOp>(node))following.push_back(&node);
+      }
+      if(extreme)for(auto* node:llvm::reverse(following)) {
+         auto relation=mlir::cast<Operator>(node);
+         columns.remove(relation.getCreatedColumns());columns.insert(relation.getUsedColumns());
+      }
+      columns.remove(win.getCreatedColumns());columns.remove(relalg::ColumnSet::from(rightKey));
+      if(extreme)columns.remove(relalg::ColumnSet::from(score));
+      MaterializationHelper payload(columns,ctx);
+      if(!extreme) {
+         auto bufferType=subop::BufferType::get(ctx,payload.createStateMembersAttr());
+         buffer=rewriter.create<subop::GenericCreateOp>(loc,bufferType);
+         buffer.getDefiningOp()->setAttr("initial_capacity",rewriter.getI64IntegerAttr(4));
+      }
       auto rows=rewriter.create<subop::ScanListOp>(loc,list,entryDef);
       mlir::Value gathered=rewriter.create<subop::GatherOp>(loc,rows,entryRef,createColumnDefMemberMappingAttr(ctx,mapping));
       std::function<mlir::Value(mlir::Value)> translate=[&](mlir::Value value)->mlir::Value {
@@ -108,6 +129,48 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
          return {};
       };
       auto stream=translate(win.getRel());if(!stream)return op.emitError("unsupported CSR Window input path");
+      if(extreme) {
+         MaterializationHelper keyHelper(rewriter.getArrayAttr(score),ctx);
+         auto type=subop::ExtremumRowsType::get(ctx,keyHelper.createStateMembersAttr(),payload.createStateMembersAttr(),extreme.getValue()=="max");
+         // A compact payload is preferable to today's wide CSR reference, which
+         // includes all Arrow array descriptors. Never buffer losing rows.
+         state=rewriter.create<subop::GenericCreateOp>(loc,type);
+         state.getDefiningOp()->setAttr("partition_local",rewriter.getUnitAttr());
+         rewriter.create<subop::MaterializeOp>(loc,stream,state,keyHelper.createColumnstateMapping(payload.getRawRefMapping()));
+         auto scanWinners=rewriter.create<subop::ScanOp>(loc,state,keyHelper.createStateColumnMapping(payload.getRawDefMapping()));
+         scanWinners->setAttr("sequential",rewriter.getUnitAttr());
+         mlir::Value winners=scanWinners;
+         auto [bestDef,bestRef]=createColumn(subop::EntryRefType::get(ctx,type),"extremum","best");
+         winners=rewriter.create<subop::LookupOp>(loc,tuples::TupleStreamType::get(ctx),winners,state,rewriter.getArrayAttr({}),bestDef);
+         auto [valueDef,valueRef]=createColumn(score.getColumn().type,"extremum","best_score");
+         auto keyMember=type.getKeyMembers().getMembers()[0];
+         winners=rewriter.create<subop::GatherOp>(loc,winners,bestRef,createColumnDefMemberMappingAttr(ctx,{{keyMember,valueDef}}));
+         auto result=op->getAttrOfType<tuples::ColumnDefAttr>("csr_extremum_result");
+         subop::MapCreationHelper helper(ctx);
+         auto value=helper.access(valueRef,loc);mlir::OpBuilder mb(ctx);mb.setInsertionPointToEnd(helper.getMapBlock());
+         if(value.getType()!=result.getColumn().type)value=mb.create<db::AsNullableOp>(loc,result.getColumn().type,value);
+         mb.create<tuples::ReturnOp>(loc,value);
+         auto mapped=rewriter.create<subop::MapOp>(loc,tuples::TupleStreamType::get(ctx),winners,rewriter.getArrayAttr(result),helper.getColRefs());
+         mapped.getFn().push_back(helper.getMapBlock());winners=mapped;
+         winners=rewriter.create<subop::CombineTupleOp>(loc,winners,tuple);
+         auto alias=cm.createDef(&rightKey.getColumn(),rewriter.getArrayAttr({leftKey}));
+         winners=rewriter.create<subop::RenamingOp>(loc,winners,rewriter.getArrayAttr(alias));
+         // Preserve the full relational definition, including residual predicates
+         // and aliases between the Window and its extremum equality filter.
+         for(auto* node:following) {
+            if(auto sel=mlir::dyn_cast<relalg::SelectionOp>(node))winners=translateSelection(winners,sel.getPredicate(),rewriter,loc);
+            else if(auto map=mlir::dyn_cast<relalg::MapOp>(node)) {
+               subop::MapCreationHelper h(ctx);
+               while(!map.getPredicate().front().empty()){auto& scalar=map.getPredicate().front().front();scalar.remove();h.getMapBlock()->push_back(&scalar);}
+               std::vector<tuples::GetColumnOp> erase;
+               h.getMapBlock()->walk([&](tuples::GetColumnOp c){c.replaceAllUsesWith(h.access(c.getAttr(),c.getLoc()));erase.push_back(c);});
+               for(auto c:erase)rewriter.eraseOp(c);
+               auto m=rewriter.create<subop::MapOp>(loc,tuples::TupleStreamType::get(ctx),winners,map.getComputedCols(),h.getColRefs());
+               m.getFn().push_back(h.getMapBlock());winners=m;
+            }else return op.emitError("unsupported operation in extremum filter region");
+         }
+         rewriter.create<tuples::ReturnOp>(loc,winners);
+      }else {
       auto [refDef,ref]=createColumn(subop::LookupEntryRefType::get(ctx,stateType),"window","local_state");
       auto bound=rewriter.create<subop::LookupOp>(loc,tuples::TupleStreamType::get(ctx),stream,state,rewriter.getArrayAttr({}),refDef);
       performAggrFuncReduce(loc,rewriter,functions,ref,bound,names,stateMapping);
@@ -117,9 +180,10 @@ static mlir::LogicalResult lowerCSRWindow(relalg::NestedOp op,mlir::ValueRange i
       auto finalBound=rewriter.create<subop::LookupOp>(loc,tuples::TupleStreamType::get(ctx),candidates,state,rewriter.getArrayAttr({}),finalDef);
       auto output=rewriter.create<subop::GatherOp>(loc,finalBound,finalRef,createColumnDefMemberMappingAttr(ctx,stateMapping));
       rewriter.create<tuples::ReturnOp>(loc,output.getResult());
+      }
    }
    mlir::Value result=nested.getResult();
-   if(required.contains(&rightKey.getColumn())) {
+   if(!extreme&&required.contains(&rightKey.getColumn())) {
       auto alias=cm.createDef(&rightKey.getColumn(),rewriter.getArrayAttr({leftKey}));
       result=rewriter.create<subop::RenamingOp>(loc,result,rewriter.getArrayAttr({alias}));
    }

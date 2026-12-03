@@ -7,6 +7,8 @@
 #include "lingodb/runtime/storage/LingoDBTable.h"
 #include "lingodb/utility/Setting.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include <map>
 #include <arrow/api.h>
 #include <nlohmann/json.hpp>
 #include <fstream>

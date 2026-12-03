@@ -1,3 +1,4 @@
+#include "ExtremumWindow.inc"
 // Physical counterpart of CSR GroupJoin: retain row identity, attach the
 // partition aggregate, and stream rows to following predicates. The nested
 // relational body remains an executable definition of the original semantics.
@@ -59,6 +60,7 @@ static unsigned forceCSRWindow(mlir::func::FuncOp f,const nlohmann::json& spec,c
       // Unsupported restriction encodings fall back before making any mutation.
       bool restrictions=true;for(auto& r:base.getRestriction().filterDescription)if(r.op==runtime::FilterOp::NOTNULL||r.op==runtime::FilterOp::IN)restrictions=false;
       if(!restrictions)continue;
+      auto extremum=matchExtremumWindow(win);
       mlir::OpBuilder b(win);auto loc=win.getLoc();auto* ctx=b.getContext();
       if(!base.getRestriction().filterDescription.empty()) {
          auto filter=b.create<relalg::SelectionOp>(loc,base.getResult().getType(),base.getResult());
@@ -74,18 +76,29 @@ static unsigned forceCSRWindow(mlir::func::FuncOp f,const nlohmann::json& spec,c
       relalg::AvailabilityCache cache;relalg::ColumnSet used;
       std::vector<mlir::Attribute> inputColumns;
       for(auto v:inputs){auto cols=mlir::cast<Operator>(v.getDefiningOp()).getAvailableColumns(cache);used.insert(cols);inputColumns.push_back(cols.asRefArrayAttr(ctx));}
-      auto available=mlir::cast<Operator>(win.getOperation()).getAvailableColumns(cache);
+      auto* finalOp=extremum.score?extremum.following.back():win.getOperation();
+      auto available=mlir::cast<Operator>(finalOp).getAvailableColumns(cache);
       auto nested=b.create<relalg::NestedOp>(loc,win.getResult().getType(),inputs,used.asRefArrayAttr(ctx),available.asRefArrayAttr(ctx));
       nested->setAttr("csr_input_columns",b.getArrayAttr(inputColumns));
       nested->setAttr("csr_window",b.getUnitAttr());nested->setAttr("csr_manifest",b.getStringAttr(manifest));
       nested->setAttr("csr_left_key",rightKeys);nested->setAttr("csr_right_key",leftKeys);
+      if(extremum.score) {
+         nested->setAttr("csr_extremum",b.getStringAttr(extremum.maximum?"max":"min"));
+         nested->setAttr("csr_extremum_score",extremum.score);
+         nested->setAttr("csr_extremum_result",extremum.result);
+      }
       auto* body=new mlir::Block;nested.getNestedFn().push_back(body);mlir::IRMapping mapping;
       for(auto v:inputs)mapping.map(v,body->addArgument(v.getType(),loc));
       mapping.map(demand.getRight(),body->getArgument(0));
       b.setInsertionPointToEnd(body);
       for(auto* op:path)b.clone(*op,mapping);
-      auto cloned=b.clone(*win.getOperation(),mapping);b.create<tuples::ReturnOp>(loc,cloned->getResult(0));
-      win.getResult().replaceAllUsesWith(nested.getResult());win.erase();
+      auto cloned=b.clone(*win.getOperation(),mapping);
+      for(auto* after:extremum.following)cloned=b.clone(*after,mapping);
+      b.create<tuples::ReturnOp>(loc,cloned->getResult(0));
+      finalOp->getResult(0).replaceAllUsesWith(nested.getResult());
+      for(auto* after:llvm::reverse(extremum.following))after->erase();
+      win.erase();
+      if(extremum.score)llvm::errs()<<"CSR_EXTREMUM direction="<<(extremum.maximum?"max":"min")<<" ties=all\n";
       for(auto* op:llvm::reverse(path))if(op->use_empty())op->erase();++applied;
    }
    if(applied)llvm::errs()<<"CSR_WINDOW partitions="<<applied<<"\n";

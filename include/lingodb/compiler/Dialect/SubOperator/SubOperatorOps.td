@@ -319,6 +319,12 @@ def ExternalCSREntryRef : SubOperator_Type<"ExternalCSREntryRef", "external_csr_
         StateMembersAttr getMembers(){return getIndex().getMembers();}
     }];
 }
+// Ordered single-partition extremum with all ties; no concurrent updates.
+def ExtremumRows : SubOperator_Type<"ExtremumRows", "extremum_rows", [State,LookupAbleState]> {
+    let parameters = (ins "StateMembersAttr":$keyMembers,"StateMembersAttr":$valueMembers,"bool":$maximum);
+    let assemblyFormat = "`<` custom<StateMembers>($keyMembers) `,` custom<StateMembers>($valueMembers) `,` $maximum `>`";
+    let extraClassDeclaration = [{ StateMembersAttr getMembers(); }];
+}
 def Buffer : SubOperator_Type<"Buffer", "buffer", [State]> {
     let summary = "growing buffer type";
     let parameters = (ins "StateMembersAttr":$members);
@@ -823,6 +829,7 @@ def MaterializeOp : SubOperator_Op<"materialize",[SubOperator,DeclareOpInterface
     let assemblyFormat = [{  $stream custom<ColumnStateMapping>($mapping) `,` $state `:` type($state)  attr-dict }];
     let extraClassDeclaration = [{
         llvm::SmallVector<Member> getWrittenMembers();
+        llvm::SmallVector<Member> getReadMembers();
 		mlir::Operation* cloneSubOp(mlir::OpBuilder& builder, mlir::IRMapping& mapping, lingodb::compiler::dialect::subop::ColumnMapping& columnMapping);
     }];
 }

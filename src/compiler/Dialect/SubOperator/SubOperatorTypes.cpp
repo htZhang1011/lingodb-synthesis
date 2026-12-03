@@ -119,3 +119,7 @@ void lingodb::compiler::dialect::subop::SubOperatorDialect::registerTypes() {
       >();
 }
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOpsTypeInterfaces.cpp.inc"
+
+subop::StateMembersAttr subop::ExtremumRowsType::getMembers() {
+   return subop::StateMembersAttr::get(getContext(), combineMembers(getKeyMembers(),getValueMembers()));
+}

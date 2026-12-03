@@ -1101,6 +1101,12 @@ void subop::GenerateOp::print(OpAsmPrinter& p) {
 llvm::SmallVector<subop::Member> subop::ScanOp::getReadMembers() {
    return getMapping().getMembers();
 }
+llvm::SmallVector<subop::Member> subop::MaterializeOp::getReadMembers() {
+   // Extremum accumulation compares the new score with the current winner.
+   if (auto state = mlir::dyn_cast<subop::ExtremumRowsType>(getState().getType()))
+      return state.getKeyMembers().getMembers();
+   return {};
+}
 llvm::SmallVector<subop::Member> subop::MaterializeOp::getWrittenMembers() {
    return getMapping().getMembers();
 }

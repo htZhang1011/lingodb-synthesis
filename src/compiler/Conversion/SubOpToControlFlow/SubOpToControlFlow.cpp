@@ -3744,7 +3744,6 @@ class ReduceOpLowering : public SubOpTupleStreamConsumerConversionPattern<subop:
       auto ref = mapping.resolve(reduceOp, reduceOp.getRef());
       EntryStorageHelper storageHelper(reduceOp, members, referenceType.hasLock(), typeConverter);
       if (reduceOp->hasAttr("atomic")) {
-         ref=rewriter.create<util::GenericMemrefCastOp>(reduceOp->getLoc(),util::RefType::get(storageHelper.getStorageType()),ref);
          auto valueRef = storageHelper.getPointer(ref, mlir::cast<subop::MemberAttr>(reduceOp.getMembers()[0]).getMember(), rewriter, reduceOp->getLoc());
          implementAtomicReduce(reduceOp, rewriter, valueRef, mapping);
       } else {

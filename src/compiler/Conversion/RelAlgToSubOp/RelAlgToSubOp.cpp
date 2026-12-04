@@ -2230,8 +2230,8 @@ void performAggrFuncReduce(mlir::Location loc, mlir::OpBuilder& rewriter, std::v
    reduceOp.getRegion().push_back(reduceBlock);
    reduceOp.getCombine().push_back(combineBlock);
 }
-#include "AggregationStrategy.inc"
-static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnDefMemberMappingAttr> performAggregation(mlir::Location loc, mlir::OpBuilder& rewriter, std::vector<std::shared_ptr<DistAggrFunc>> distAggrFuncs, relalg::OrderedAttributes keyAttributes, mlir::Value stream, std::function<void(mlir::Location, mlir::OpBuilder&, std::vector<std::shared_ptr<DistAggrFunc>>, tuples::ColumnRefAttr, mlir::Value, std::vector<mlir::Attribute>, DefMappingCollector)> createReduceFn, mlir::DenseI64ArrayAttr denseRadices = {}, mlir::DictionaryAttr aggregationPlan = {}, mlir::ArrayAttr sharedInitial = {}) {
+#include "DenseSelection.inc"
+static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnDefMemberMappingAttr> performAggregation(mlir::Location loc, mlir::OpBuilder& rewriter, std::vector<std::shared_ptr<DistAggrFunc>> distAggrFuncs, relalg::OrderedAttributes keyAttributes, mlir::Value stream, std::function<void(mlir::Location, mlir::OpBuilder&, std::vector<std::shared_ptr<DistAggrFunc>>, tuples::ColumnRefAttr, mlir::Value, std::vector<mlir::Attribute>, DefMappingCollector)> createReduceFn, mlir::DenseI64ArrayAttr denseRadices = {}) {
    auto* context = rewriter.getContext();
    auto& colManager = context->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
    mlir::Value state;
@@ -2276,12 +2276,8 @@ static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnD
 
       auto createOp = rewriter.create<subop::GenericCreateOp>(loc, stateType);
       state = createOp.getRes();
-      if(aggregationPlan)createOp->setAttr("aggregation_plan",aggregationPlan);
-      if(sharedInitial)createOp->setAttr("dense_shared_initial_values",sharedInitial);
       auto lookupOp = rewriter.create<subop::LookupOrInsertOp>(loc, tuples::TupleStreamType::get(rewriter.getContext()), stream, state, keyAttributes.getArrayAttr(rewriter.getContext()), referenceDefAttr);
       afterLookup = lookupOp;
-      if(aggregationPlan)lookupOp->setAttr("aggregation_plan",aggregationPlan);
-      if(sharedInitial)lookupOp->setAttr("dense_shared",rewriter.getUnitAttr());
       lookupOp.getInitFn().push_back(initialValueBlock);
       mlir::Block* equalBlock = new Block;
       lookupOp.getEqFn().push_back(equalBlock);
@@ -2299,10 +2295,6 @@ static std::tuple<mlir::Value, subop::ColumnDefMemberMappingAttr, subop::ColumnD
 
    auto referenceRefAttr = colManager.createRef(&referenceDefAttr.getColumn());
    createReduceFn(loc, rewriter, distAggrFuncs, referenceRefAttr, afterLookup, createMemberAttrArray(context, members).getValue().vec(), defMapping);
-   for(auto* user:afterLookup.getUsers())if(auto reduce=mlir::dyn_cast<subop::ReduceOp>(user)){
-      if(aggregationPlan)reduce->setAttr("aggregation_plan",aggregationPlan);
-      if(sharedInitial){reduce->setAttr("dense_shared",rewriter.getUnitAttr());reduce->setAttr("atomic",rewriter.getUnitAttr());}
-   }
    return {state, createColumnDefMemberMappingAttr(context, defMapping), createColumnDefMemberMappingAttr(context, computedDefMapping)};
 }
 class WindowLowering : public OpConversionPattern<relalg::WindowOp> {
@@ -2741,8 +2733,8 @@ class AggregationLowering : public OpConversionPattern<relalg::AggregationOp> {
             projectionAttrs.insert(projectionAttrs.end(), distinctAttrs.begin(), distinctAttrs.end());
             tree = rewriter.create<relalg::ProjectionOp>(loc, relalg::SetSemantic::distinct, tree, relalg::OrderedAttributes::fromVec(projectionAttrs).getArrayAttr(rewriter.getContext()));
          }
-         auto dense = analyzedAggregation.distAggrFuncs.size()==1 && distinctBy.getAttrs().empty() ? chooseAggregationStrategy(aggregationOp,keyAttributes,x.second) : mlir::DenseI64ArrayAttr{};
-         auto partialResult = performAggregation(loc, rewriter, x.second, keyAttributes, tree, performAggrFuncReduce,dense,aggregationOp->getAttrOfType<mlir::DictionaryAttr>("aggregation_plan"),aggregationOp->getAttrOfType<mlir::ArrayAttr>("dense_shared_initial_values"));
+         auto dense = analyzedAggregation.distAggrFuncs.size()==1 && distinctBy.getAttrs().empty() ? chooseDenseAggregation(aggregationOp,keyAttributes,x.second) : mlir::DenseI64ArrayAttr{};
+         auto partialResult = performAggregation(loc, rewriter, x.second, keyAttributes, tree, performAggrFuncReduce,dense);
          subResults.push_back(partialResult);
       }
       if (subResults.empty()) {

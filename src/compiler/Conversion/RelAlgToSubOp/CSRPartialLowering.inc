@@ -2,11 +2,11 @@
 // aggregate remains outside this region; no relational semantics are changed.
 static mlir::LogicalResult lowerCSRPartial(relalg::NestedOp op,mlir::Value left,mlir::Value right,mlir::ConversionPatternRewriter& rewriter) {
    auto loc=op.getLoc();auto* ctx=rewriter.getContext();
-   relalg::AggregationOp agg;relalg::InnerJoinOp join;relalg::MapOp mapOp;
+   relalg::AggregationOp agg;relalg::InnerJoinOp join;llvm::SmallVector<relalg::MapOp> mapOps;
    for(auto& operation:op.getNestedFn().front()) {
       if(auto x=mlir::dyn_cast<relalg::AggregationOp>(operation)) agg=x;
       if(auto x=mlir::dyn_cast<relalg::InnerJoinOp>(operation)) join=x;
-      if(auto x=mlir::dyn_cast<relalg::MapOp>(operation)) mapOp=x;
+      if(auto x=mlir::dyn_cast<relalg::MapOp>(operation)) mapOps.push_back(x);
    }
    if(!agg || !join) return op.emitError("CSR partial requires intact Aggregate(Join) region");
    AggregationLowering analyzer(ctx);AggregationLowering::AnalyzedAggregation analyzed;
@@ -59,7 +59,7 @@ static mlir::LogicalResult lowerCSRPartial(relalg::NestedOp op,mlir::Value left,
       auto gathered=rewriter.create<subop::GatherOp>(loc,rows,entryRef,createColumnDefMemberMappingAttr(ctx,mapping));
       auto combined=rewriter.create<subop::CombineTupleOp>(loc,gathered,tuple);
       mlir::Value filtered=translateSelection(combined,join.getPredicate(),rewriter,loc);
-      if(mapOp) {
+      for(auto mapOp:mapOps) {
          subop::MapCreationHelper helper(ctx);
          while(!mapOp.getPredicate().front().empty()) {auto& operation=mapOp.getPredicate().front().front();operation.remove();helper.getMapBlock()->push_back(&operation);}
          std::vector<tuples::GetColumnOp> erase;

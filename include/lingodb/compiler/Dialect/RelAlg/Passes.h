@@ -44,6 +44,7 @@ std::unique_ptr<mlir::Pass> createDataPropertiesPass(catalog::Catalog* catalog);
 std::unique_ptr<mlir::Pass> createLateDimensionPass();
 std::unique_ptr<mlir::Pass> createCSRPropertiesPass(catalog::Catalog* catalog);
 std::unique_ptr<mlir::Pass> createForceCSRGroupJoinPass(bool prepareAccess = false);
+std::unique_ptr<mlir::Pass> createCSRPartitionAggregationPass();
 void registerQueryOptimizationPasses();
 void setStaticCatalog(std::shared_ptr<catalog::Catalog> catalog);
 void createQueryOptPipeline(mlir::OpPassManager& pm, catalog::Catalog* catalog);

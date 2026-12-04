@@ -147,6 +147,7 @@ static void preferSmallCSRDimensionBuild(mlir::func::FuncOp function,const nlohm
 }
 #include "CSRWindow.inc"
 #include "CSRPartialAggregate.inc"
+#include "CSRPartitionAggregation.inc"
 #include "CSRStream.inc"
 #include "CSRAutoAccess.inc"
 class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::OperationPass<mlir::func::FuncOp>> {
@@ -257,3 +258,5 @@ std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createForceCSRGr
 
 std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createDataPropertiesPass(catalog::Catalog* c){return std::make_unique<DataPropertiesPass>(c);}
 std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createLateDimensionPass(){return std::make_unique<LateDimensionPass>();}
+
+std::unique_ptr<mlir::Pass> lingodb::compiler::dialect::relalg::createCSRPartitionAggregationPass(){return std::make_unique<CSRPartitionAggregation>();}

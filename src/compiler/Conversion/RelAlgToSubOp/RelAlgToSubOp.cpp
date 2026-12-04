@@ -1966,7 +1966,13 @@ class MaxAggrFunc : public DistAggrFunc {
       if (mlir::isa<db::NullableType>(stateType)) {
          return builder.create<db::NullOp>(loc, stateType);
       } else {
-         return builder.create<db::ConstantOp>(loc, stateType, builder.getI64IntegerAttr(0));
+         mlir::Attribute minimum;
+         if(auto i=mlir::dyn_cast<mlir::IntegerType>(stateType))minimum=builder.getIntegerAttr(i,llvm::APInt::getSignedMinValue(i.getWidth()));
+         else if(auto d=mlir::dyn_cast<db::DecimalType>(stateType)){unsigned width=d.getP()<19?64:128;minimum=builder.getIntegerAttr(builder.getIntegerType(width),llvm::APInt::getSignedMinValue(width));}
+         else if(stateType.isF32())minimum=builder.getF32FloatAttr(-std::numeric_limits<float>::infinity());
+         else if(stateType.isF64())minimum=builder.getF64FloatAttr(-std::numeric_limits<double>::infinity());
+         else minimum=builder.getI64IntegerAttr(std::numeric_limits<int64_t>::lowest());
+         return builder.create<db::ConstantOp>(loc, stateType, minimum);
       }
    }
    mlir::Value aggregate(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value state, mlir::ValueRange args) override {
@@ -2013,14 +2019,7 @@ class MinAggrFunc : public DistAggrFunc {
                                          return (mlir::Attribute) builder.getIntegerAttr(mlir::IntegerType::get(context, 128), mlir::APInt(128, parts));
                                       })
                                       .Case<::mlir::IntegerType>([&](::mlir::IntegerType t) {
-                                         if (t.getWidth() == 32) {
-                                            return (mlir::Attribute) builder.getI32IntegerAttr(std::numeric_limits<int32_t>::max());
-                                         } else if (t.getWidth() == 64) {
-                                            return (mlir::Attribute) builder.getI64IntegerAttr(std::numeric_limits<int64_t>::max());
-                                         } else {
-                                            assert(false && "should not happen");
-                                            return mlir::Attribute();
-                                         }
+                                         return (mlir::Attribute) builder.getIntegerAttr(t,llvm::APInt::getSignedMaxValue(t.getWidth()));
                                       })
                                       .Case<::mlir::FloatType>([&](::mlir::FloatType t) {
                                          if (t.getWidth() == 32) {

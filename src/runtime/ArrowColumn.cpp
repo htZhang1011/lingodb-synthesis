@@ -167,7 +167,6 @@ void ArrowColumnBuilder::addBinary(bool isValid, lingodb::runtime::VarLen32 stri
    if (!isValid) {
       handleStatus(typedBuilder->AppendNull());
    } else {
-      std::string str = (string).str();
       handleStatus(typedBuilder->Append(string.getPtr(), string.getLen()));
    }
 }

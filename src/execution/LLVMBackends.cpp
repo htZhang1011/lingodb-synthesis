@@ -74,11 +74,16 @@ namespace utility = lingodb::utility;
 // Opt-in diagnostic for serialized runtime calls in the generated main.
 // Loop-body calls and parallel callbacks are deliberately not instrumented.
 static std::vector<std::string> replayStageNames;
-static thread_local std::array<uint64_t,256> replayStageStart{},replayStageNs{};
+static thread_local std::array<uint64_t,256> replayStageStart{},replayStageNs{},replayGapNs{};
+static thread_local uint64_t replayLastMark=0;
 static void replayStageMark(uint32_t id,uint32_t end) {
    auto now=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
    if(end)replayStageNs.at(id)+=now-replayStageStart.at(id);
-   else replayStageStart.at(id)=now;
+   else {
+      if(replayLastMark)replayGapNs.at(id)+=now-replayLastMark;
+      replayStageStart.at(id)=now;
+   }
+   replayLastMark=now;
 }
 static bool replayStagesEnabled() {
    const char* flag=std::getenv("LINGODB_REPLAY_STAGES");
@@ -982,7 +987,7 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
             gateRead('G');
             runtime::setCurrentExecutionContext(executionContext);
             runtime::scan_audit::begin();
-            if(replayStagesEnabled())replayStageNs.fill(0);
+            if(replayStagesEnabled()){replayStageNs.fill(0);replayGapNs.fill(0);replayLastMark=0;}
             rusage cpuBefore{},cpuAfter{};
             if(cpuAudit)getrusage(RUSAGE_SELF,&cpuBefore);
             auto begin=std::chrono::steady_clock::now();
@@ -996,6 +1001,10 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
                <<" involuntary_switches="<<cpuAfter.ru_nivcsw-cpuBefore.ru_nivcsw<<'\n';
             if(replayStagesEnabled())for(size_t stage=0;stage<replayStageNames.size();++stage)
                std::cerr<<"REPLAY_STAGE iteration="<<i<<" id="<<stage<<" ns="<<replayStageNs[stage]<<" name="<<replayStageNames[stage]<<'\n';
+            // Capture inline main work between the existing call markers.
+            // No loop-body instrumentation or extra generated-code calls.
+            if(replayStagesEnabled())for(size_t stage=0;stage<replayStageNames.size();++stage)
+               std::cerr<<"REPLAY_GAP iteration="<<i<<" before_id="<<stage<<" ns="<<replayGapNs[stage]<<" name="<<replayStageNames[stage]<<'\n';
             auto result=executionContext->getResultOfType<runtime::ArrowTable>(0);
             if(!result)throw std::runtime_error("replay requires a query result");
             auto table=result.value()->get();

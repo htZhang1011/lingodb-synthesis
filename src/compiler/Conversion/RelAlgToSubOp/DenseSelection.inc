@@ -45,11 +45,14 @@ static mlir::DenseI64ArrayAttr chooseDenseAggregation(relalg::AggregationOp op,r
    if(budget<=0||total<=0||capacity>uint64_t(budget)/bytes||capacity>uint64_t(total)/workers/bytes){accept=false;reason="certificate_budget";}
    else if(denseMaxSlots.getValue()<=0||denseMaxBytes.getValue()<=0||
            capacity>uint64_t(denseMaxSlots.getValue())||capacity>uint64_t(denseMaxBytes.getValue())/bytes){accept=false;reason="worker_ceiling";}
-   else if(known && denseWork>hashWork){accept=false;reason="init_merge_cost";}
+   // A coarse work proxy is unreliable near the crossover. Preserve the
+   // established dense implementation unless sparse has a clear (2x) margin;
+   // the hard per-worker ceilings above are never relaxed by this margin.
+   else if(known && denseWork>2.0*hashWork){accept=false;reason="init_merge_cost";}
    else if(!known && capacity>4096){accept=false;reason="unknown_input";}
    llvm::errs()<<"AGG_STATE_CHOICE state="<<(accept?"local_dense":"native_sparse_hash")
       <<" capacity="<<capacity<<" bytes_per_worker="<<capacity*bytes<<" workers="<<workers
-      <<" input_rows="<<rows<<" dense_work="<<denseWork<<" hash_work="<<hashWork<<" reason="<<reason<<"\n";
+      <<" switch_margin=2 input_rows="<<rows<<" dense_work="<<denseWork<<" hash_work="<<hashWork<<" reason="<<reason<<"\n";
    if(!accept)return {};
    op->setAttr("dense_capacity",mlir::IntegerAttr::get(mlir::IntegerType::get(op.getContext(),64),capacity));
    return mlir::DenseI64ArrayAttr::get(op.getContext(),radices);

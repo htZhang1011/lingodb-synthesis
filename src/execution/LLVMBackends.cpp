@@ -1007,18 +1007,24 @@ class DefaultCPULLVMBackend : public execution::ExecutionBackend {
                std::cerr<<"REPLAY_GAP iteration="<<i<<" before_id="<<stage<<" ns="<<replayGapNs[stage]<<" name="<<replayStageNames[stage]<<'\n';
             auto result=executionContext->getResultOfType<runtime::ArrowTable>(0);
             if(!result)throw std::runtime_error("replay requires a query result");
-            auto table=result.value()->get();
-            if(table->num_rows()==1 && table->num_columns()==1) {
+            auto* returned=result.value();
+            const auto rows=returned->numRows(),columns=returned->numColumns();
+            std::cerr<<"REPLAY_FORMAT iteration="<<i<<" format="<<(returned->isNativeRows()?"native_rows":"arrow")<<" row_bytes="<<returned->nativeRowSize()<<'\n';
+            if(rows==1 && columns==1) {
+               auto table=returned->get();
                auto scalar=table->column(0)->GetScalar(0).ValueOrDie();
                std::cerr<<"REPLAY iteration="<<i<<" execution_ns="<<ns<<" result="<<scalar->ToString()<<'\n';
             } else {
-               std::cerr<<"REPLAY_TABLE iteration="<<i<<" execution_ns="<<ns<<" rows="<<table->num_rows()<<" columns="<<table->num_columns()<<'\n';
+               std::cerr<<"REPLAY_TABLE iteration="<<i<<" execution_ns="<<ns<<" rows="<<rows<<" columns="<<columns<<'\n';
                // Check the first and last complete result. Serializing every
                // intermediate result dominates large-output replay and perturbs
                // the residency/scheduling between otherwise hot query calls.
-               if(i==0 || i+1==repeats) for(int64_t row=0;row<table->num_rows();++row)
-                  for(int col=0;col<table->num_columns();++col)
-                     std::cerr<<"REPLAY_CELL "<<i<<' '<<row<<' '<<col<<' '<<table->column(col)->GetScalar(row).ValueOrDie()->ToString()<<'\n';
+               if(i==0 || i+1==repeats) {
+                  auto table=returned->get(); // format conversion outside native-result execution
+                  for(int64_t row=0;row<table->num_rows();++row)
+                     for(int col=0;col<table->num_columns();++col)
+                        std::cerr<<"REPLAY_CELL "<<i<<' '<<row<<' '<<col<<' '<<table->column(col)->GetScalar(row).ValueOrDie()->ToString()<<'\n';
+               }
             }
             runtime::scan_audit::finish(ns);
             executionContext->resetForReplay();

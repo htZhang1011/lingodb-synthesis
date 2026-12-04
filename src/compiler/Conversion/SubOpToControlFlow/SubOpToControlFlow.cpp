@@ -1274,8 +1274,7 @@ class CreateFromResultTableLowering : public SubOpConversionPattern<subop::Creat
       return success();
    }
 };
-class CreateTableLowering : public SubOpConversionPattern<subop::GenericCreateOp> {
-   std::string arrowDescrFromType(mlir::Type type) const {
+static std::string arrowDescrFromType(mlir::Type type) {
       if (type.isIndex()) {
          return "int[64]";
       } else if (isIntegerType(type, 1)) {
@@ -1311,6 +1310,9 @@ class CreateTableLowering : public SubOpConversionPattern<subop::GenericCreateOp
       assert(false);
       return "";
    }
+
+#include "NativeResultLowering.inc"
+class CreateTableLowering : public SubOpConversionPattern<subop::GenericCreateOp> {
 
    public:
    using SubOpConversionPattern<subop::GenericCreateOp>::SubOpConversionPattern;
@@ -4249,6 +4251,7 @@ PatternList getCPUPatternList(TypeConverter& typeConverter, mlir::MLIRContext* c
    patterns.insertPattern<CreateTableLowering>(typeConverter, ctxt);
    patterns.insertPattern<MaterializeTableLowering>(typeConverter, ctxt);
    patterns.insertPattern<CreateFromResultTableLowering>(typeConverter, ctxt);
+   patterns.insertPattern<CreateFromNativeRowsLowering>(typeConverter, ctxt);
    //SimpleState
    patterns.insertPattern<CreateSimpleStateLowering>(typeConverter, ctxt);
    patterns.insertPattern<ScanRefsSimpleStateLowering>(typeConverter, ctxt);

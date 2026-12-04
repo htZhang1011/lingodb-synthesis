@@ -1861,6 +1861,7 @@ class TmpLowering : public OpConversionPattern<relalg::TmpOp> {
       return success();
    }
 };
+#include "NativeResultLowering.inc"
 class MaterializeLowering : public OpConversionPattern<relalg::MaterializeOp> {
    public:
    using OpConversionPattern<relalg::MaterializeOp>::OpConversionPattern;
@@ -1875,6 +1876,9 @@ class MaterializeLowering : public OpConversionPattern<relalg::MaterializeOp> {
          auto columnAttr = mlir::cast<tuples::ColumnRefAttr>(materializeOp.getCols()[i]);
          mapping.push_back({colMember, columnAttr});
          colNames.push_back(columnName);
+      }
+      if(auto native=lowerNativeOutput(materializeOp,adaptor.getRel(),localTableType,rewriter.getArrayAttr(colNames),mapping,rewriter)) {
+         rewriter.replaceOp(materializeOp,native);return success();
       }
       //todo: think about if this is really okay: two states have the same members...
       mlir::Value resultTable = rewriter.create<subop::GenericCreateOp>(materializeOp->getLoc(), subop::ResultTableType::get(getContext(), localTableType.getMembers()));

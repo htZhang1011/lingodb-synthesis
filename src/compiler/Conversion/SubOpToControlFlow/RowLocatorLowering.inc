@@ -34,9 +34,16 @@ class LookupRowLocatorLowering : public SubOpTupleStreamConsumerConversionPatter
    auto arrays=r.create<util::LoadElementOp>(loc,chunksPtr,desc,4);
    mlir::Value key=mapping.resolve(op,mlir::cast<tuples::ColumnRefAttr>(op.getKeys()[0]));
    if(!key.getType().isInteger(64))key=r.create<arith::ExtSIOp>(loc,i64,key);
-   auto end=r.create<arith::AddIOp>(loc,base,count);
-   auto valid=r.create<arith::AndIOp>(loc,r.create<arith::CmpIOp>(loc,arith::CmpIPredicate::sge,key,base),
-      r.create<arith::CmpIOp>(loc,arith::CmpIPredicate::slt,key,end));
+   mlir::Value valid;
+   if(op->hasAttr("keyed_resolve_matched")) {
+      // This key encodes a reference produced by the preceding successful match.
+      // Locate its Arrow chunk, but do not perform membership filtering again.
+      valid=r.create<arith::ConstantIntOp>(loc,1,1);
+   } else {
+      auto end=r.create<arith::AddIOp>(loc,base,count);
+      valid=r.create<arith::AndIOp>(loc,r.create<arith::CmpIOp>(loc,arith::CmpIPredicate::sge,key,base),
+         r.create<arith::CmpIOp>(loc,arith::CmpIPredicate::slt,key,end));
+   }
    auto rowType=locatorRowType(state.getMembers());
    auto result=r.create<scf::IfOp>(loc,mlir::TypeRange{rowType},valid,true);
    r.atStartOf(result.thenBlock(),[&](SubOpRewriter& b) {

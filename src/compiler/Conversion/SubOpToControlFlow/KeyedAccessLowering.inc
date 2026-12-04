@@ -63,8 +63,19 @@ class LookupDenseKeyedLowering : public SubOpTupleStreamConsumerConversionPatter
  LogicalResult match(subop::LookupOp op) const override {return success(mlir::isa<subop::DenseKeyedType>(op.getState().getType()));}
  void rewrite(subop::LookupOp op,OpAdaptor adaptor,SubOpRewriter& b,ColumnMapping& mapping) const override {
    auto t=mlir::cast<subop::DenseKeyedType>(op.getState().getType());auto loc=op.getLoc();
-   auto [index,valid]=keyedIndex(b,loc,mapping.resolve(op,mlir::cast<tuples::ColumnRefAttr>(op.getKeys()[0])),t.getCapacity());
+   auto key=mapping.resolve(op,mlir::cast<tuples::ColumnRefAttr>(op.getKeys()[0]));
    auto entry=keyedEntry(t,typeConverter);auto list=keyedList(getContext());auto ptr=list.getType(1);
+   if(op->hasAttr("keyed_resolve_matched")) {
+      // Same immutable state and key as the successful original match:
+      // neither another bounds test nor another occupancy-byte load is needed.
+      auto index=b.create<arith::IndexCastOp>(loc,b.getIndexType(),key);
+      auto slot=keyedSlot(b,loc,adaptor.getState(),index,entry);
+      auto value=b.create<util::GenericMemrefCastOp>(loc,ptr,keyedField(b,loc,slot,entry,1));
+      auto present=b.create<arith::ConstantIntOp>(loc,1,1);
+      mapping.define(op.getRef(),b.create<util::PackOp>(loc,mlir::ValueRange{present,value}));
+      b.replaceTupleStream(op,mapping);return;
+   }
+   auto [index,valid]=keyedIndex(b,loc,key,t.getCapacity());
    auto result=b.create<scf::IfOp>(loc,mlir::TypeRange{list},valid,true);
    b.atStartOf(result.thenBlock(),[&](SubOpRewriter& c){
       auto slot=keyedSlot(c,loc,adaptor.getState(),index,entry);

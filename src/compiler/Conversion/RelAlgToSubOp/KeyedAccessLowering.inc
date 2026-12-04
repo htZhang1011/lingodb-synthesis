@@ -1,4 +1,7 @@
 // Shared lowering for normal joins and dimension accesses inside CSR regions.
+// Payload bindings describe columns already obtained from a successful unique-key
+// match. A deferred read restores those same columns from the same immutable state
+// and unchanged (or directly aliased) keys; it does not perform another join.
 struct KeyedReadBinding {
    mlir::Value state;
    mlir::ArrayAttr probeKeys;
@@ -39,8 +42,10 @@ static void forwardKeyedAliases(mlir::ArrayAttr aliases,KeyedAccessBindings& bin
       bindings.columns[it==renamed.end()?column:&it->second.getColumn()]=copy;
    }
 }
-static mlir::Value emitKeyedRead(mlir::Value stream,mlir::Value state,mlir::ArrayAttr keys,
-      const DefMappingCollector& columns,mlir::ConversionPatternRewriter& b,mlir::Location loc) {
+enum class KeyedAccessKind { Match, ResolveMatched };
+static mlir::Value emitKeyedAccess(mlir::Value stream,mlir::Value state,mlir::ArrayAttr keys,
+      const DefMappingCollector& columns,mlir::ConversionPatternRewriter& b,mlir::Location loc,
+      KeyedAccessKind kind=KeyedAccessKind::Match) {
    auto* ctx=b.getContext();mlir::Type refType;
    if(auto locator=mlir::dyn_cast<subop::RowLocatorType>(state.getType()))
       refType=subop::TableEntryRefType::get(ctx,locator.getMembers());
@@ -49,6 +54,9 @@ static mlir::Value emitKeyedRead(mlir::Value stream,mlir::Value state,mlir::Arra
    auto [listDef,listRef]=createColumn(listType,"keyed","matches");
    auto [rowDef,rowRef]=createColumn(refType,"keyed","row");
    auto lookup=b.create<subop::LookupOp>(loc,tuples::TupleStreamType::get(ctx),stream,state,keys,listDef);
+   // The existing Lookup carrier is retained for SubOp dependency/fusion interfaces.
+   // ResolveMatched is a guaranteed singleton, not a new membership test.
+   if(kind==KeyedAccessKind::ResolveMatched)lookup->setAttr("keyed_resolve_matched",b.getUnitAttr());
    auto nested=b.create<subop::NestedMapOp>(loc,tuples::TupleStreamType::get(ctx),lookup,b.getArrayAttr(listRef));
    nested->setAttr("keyed_read",b.getUnitAttr());
    auto* body=new mlir::Block;auto tuple=body->addArgument(tuples::TupleType::get(ctx),loc);
@@ -89,7 +97,7 @@ static mlir::Value translateKeyedJoin(mlir::Operation* plan,mlir::Value probe,ml
    }
    DefMappingCollector mapping;
    for(auto [member,col]:access->columns)if(needed.contains(&col.getColumn()))mapping.push_back({member,col});
-   auto result=emitKeyedRead(probe,access->state,probeKeys,mapping,b,loc);
+   auto result=emitKeyedAccess(probe,access->state,probeKeys,mapping,b,loc);
    if(!membership) {
       auto build=mlir::cast<tuples::ColumnRefAttr>(buildKeys[0]);
       if(needed.contains(&build.getColumn())){
@@ -114,7 +122,7 @@ static std::vector<DeferredKeyedRead> planDeferredKeyedReads(mlir::Operation* op
    if(!late||!input)return result;
    auto available=relalg::ColumnSet::fromArrayAttr(input);
    for(auto attr:late) {
-      auto col=mlir::cast<tuples::ColumnRefAttr>(attr);if(!materialized.contains(&col.getColumn()))continue;
+      auto col=mlir::cast<tuples::ColumnRefAttr>(attr);if(!materialized.contains(&col.getColumn()) || !available.contains(&col.getColumn()))continue;
       auto it=bindings.columns.find(&col.getColumn());if(it==bindings.columns.end())continue;
       auto binding=it->second;
       if(!relalg::ColumnSet::fromArrayAttr(binding->probeKeys).isSubsetOf(available))continue;
@@ -131,6 +139,9 @@ static std::vector<DeferredKeyedRead> planDeferredKeyedReads(mlir::Operation* op
 }
 static mlir::Value finishDeferredKeyedReads(mlir::Value stream,
       const std::vector<DeferredKeyedRead>& reads,mlir::ConversionPatternRewriter& b,mlir::Location loc) {
-   for(auto& read:reads)stream=emitKeyedRead(stream,read.source->state,read.source->probeKeys,read.columns,b,loc);
+   for(auto& read:reads) {
+      stream=emitKeyedAccess(stream,read.source->state,read.source->probeKeys,read.columns,b,loc,KeyedAccessKind::ResolveMatched);
+      llvm::errs()<<"KEYED_REF_RESOLVED columns="<<read.columns.size()<<"\n";
+   }
    return stream;
 }

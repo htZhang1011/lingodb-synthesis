@@ -42,7 +42,27 @@ class CSRProperties : public mlir::PassWrapper<CSRProperties,mlir::OperationPass
    CSRProperties(catalog::Catalog* c):catalog(c){}
    llvm::StringRef getArgument() const override{return "relalg-csr-properties";}
    void runOnOperation() override {
-      if(csrManifest.getValue().empty()) return;
+      if(csrManifest.getValue().empty()) {
+         if(!catalog)return;
+         auto path=std::filesystem::path(catalog->getDbDir())/"access-paths.json";
+         if(!std::filesystem::exists(path))return;
+         try {
+            std::ifstream file(path);nlohmann::json registry;file>>registry;
+            if(registry.at("version")!=1)throw std::runtime_error("unsupported access registry version");
+            llvm::SmallVector<mlir::Attribute> matches;
+            for(auto& item:registry.at("indexes")) {
+               if(item.at("kind")!="csr")continue;
+               bool relevant=false;getOperation().walk([&](relalg::BaseTableOp b){if(b.getTableIdentifier()==item.at("table").get<std::string>())relevant=true;});
+               if(!relevant)continue;
+               auto manifest=std::filesystem::path(item.at("manifest").get<std::string>());
+               if(manifest.is_relative())manifest=path.parent_path()/manifest;
+               if(!std::filesystem::exists(manifest))throw std::runtime_error("registered CSR manifest missing");
+               matches.push_back(mlir::StringAttr::get(&getContext(),manifest.string()));
+            }
+            if(!matches.empty())getOperation()->setAttr("csr_registry",mlir::ArrayAttr::get(&getContext(),matches));
+         } catch(const std::exception& e){getOperation().emitError(e.what());signalPassFailure();}
+         return;
+      }
       try {
          auto spec=readSpec();
          if(spec.value("strategy",std::string())=="partial") getOperation()->setAttr("csr_partial_request",mlir::UnitAttr::get(&getContext()));
@@ -128,6 +148,7 @@ static void preferSmallCSRDimensionBuild(mlir::func::FuncOp function,const nlohm
 #include "CSRWindow.inc"
 #include "CSRPartialAggregate.inc"
 #include "CSRStream.inc"
+#include "CSRAutoAccess.inc"
 class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::OperationPass<mlir::func::FuncOp>> {
  public:
    bool prepareAccess = false;
@@ -135,7 +156,11 @@ class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::Opera
    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ForceCSRGroupJoin)
    llvm::StringRef getArgument() const override{return "relalg-force-csr-groupjoin";}
    void runOnOperation() override {
-      if(csrManifest.getValue().empty()) return;
+      if(csrManifest.getValue().empty()) {
+         try {automaticCSR(getOperation(),prepareAccess);}
+         catch(const std::exception& e){getOperation().emitError(e.what());signalPassFailure();}
+         return;
+      }
       try {
          auto spec=readSpec(); auto table=spec.at("table").get<std::string>(); auto key=spec.at("key").get<std::string>();
          if (prepareAccess) {
@@ -149,21 +174,7 @@ class ForceCSRGroupJoin : public mlir::PassWrapper<ForceCSRGroupJoin,mlir::Opera
          if(spec.value("strategy",std::string())=="stream") { forceCSRStream(getOperation(),spec,csrManifest.getValue()); return; }
          relalg::AvailabilityCache cache; unsigned applied=0;
          auto configure=[&](relalg::GroupJoinOp group, bool replacingJoin=false) {
-            auto base=group.getRight().getDefiningOp<relalg::BaseTableOp>();
-            if(!base || base.getTableIdentifier()!=table) return;
-            if(group.getBehavior()!=relalg::GroupJoinBehavior::inner || group.getRightCols().size()!=1 || group.getLeftCols().size()!=1) throw std::runtime_error("CSR requires single-key inner GroupJoin");
-            auto keyDef=mlir::dyn_cast_or_null<tuples::ColumnDefAttr>(base.getColumns().get(key));
-            auto rightKey=mlir::cast<tuples::ColumnRefAttr>(group.getRightCols()[0]);
-            auto leftKey=mlir::cast<tuples::ColumnRefAttr>(group.getLeftCols()[0]);
-            if(!keyDef || &keyDef.getColumn()!=&rightKey.getColumn()) throw std::runtime_error("CSR index key mismatch");
-            if(!leftKey.getColumn().type.isInteger(64) || !rightKey.getColumn().type.isInteger(64)) throw std::runtime_error("CSR requires non-null i64 keys");
-            auto outer=mlir::cast<Operator>(group.getLeft().getDefiningOp());
-            if(!outer.getFDs().isDuplicateFreeKey(relalg::ColumnSet::from(leftKey))) throw std::runtime_error("CSR outer uniqueness not proven");
-            if(!replacingJoin && !base->hasOneUse()) throw std::runtime_error("CSR shared inner scan unsupported");
-            moveRestrictions(base,group);
-            group->setAttr("impl",mlir::StringAttr::get(&getContext(),"csr"));
-            group->setAttr("csr_manifest",mlir::StringAttr::get(&getContext(),csrManifest.getValue()));
-            ++applied;
+            if(configureIndexedGroup(group,spec,csrManifest.getValue(),replacingJoin))++applied;
          };
          getOperation().walk([&](relalg::GroupJoinOp group){configure(group);});
          llvm::SmallVector<relalg::AggregationOp> aggregates;

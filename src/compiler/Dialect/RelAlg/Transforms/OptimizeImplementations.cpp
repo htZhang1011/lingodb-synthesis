@@ -308,7 +308,7 @@ class OptimizeImplementations : public mlir::PassWrapper<OptimizeImplementations
             auto* defAttr = &relationDefAttr.getColumn();
             auto fromExisting = mlir::cast<tuples::ColumnRefAttr>(mlir::cast<mlir::ArrayAttr>(relationDefAttr.getFromExisting())[exisingOffset]);
             if (excluded.contains(&fromExisting.getColumn())) continue;
-            mlir::Value value = rewriter.create<tuples::GetColumnOp>(loc, rewriter.getI64Type(), fromExisting, tupleArg);
+            mlir::Value value = rewriter.create<tuples::GetColumnOp>(loc, fromExisting.getColumn().type, fromExisting, tupleArg);
             if (fromExisting.getColumn().type != defAttr->type) {
                mlir::Value tmp = rewriter.create<db::AsNullableOp>(loc, defAttr->type, value);
                value = tmp;

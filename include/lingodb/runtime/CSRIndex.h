@@ -11,6 +11,7 @@ struct CSRIndexView {
    int64_t maxKey;
    const int32_t* offsets;
    const ArrayView** arrays;
+   const int32_t* rowIds; // null: contiguous payload; otherwise CSR slot -> base row
 };
 class CSRIndex {
    struct Impl;

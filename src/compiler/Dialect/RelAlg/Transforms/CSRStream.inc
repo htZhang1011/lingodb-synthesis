@@ -54,7 +54,7 @@ static bool exposeCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec) {
    }
    return false;
 }
-static void forceCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec,const std::string& manifest) {
+static void forceCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec,const std::string& manifest,bool required=true) {
    // A query may contain independent occurrences of the same indexed relation.
    // Each successful reassociation exposes one previously hidden CSR input.
    while (exposeCSRStream(f,spec)) {}
@@ -100,5 +100,5 @@ static void forceCSRStream(mlir::func::FuncOp f,const nlohmann::json& spec,const
       join->setAttr("leftHash",lk);join->setAttr("rightHash",rk);join->setAttr("csr_join",mlir::UnitAttr::get(f.getContext()));join->setAttr("csr_manifest",mlir::StringAttr::get(f.getContext(),manifest));join->setAttr("impl",mlir::StringAttr::get(f.getContext(),"csr"));++count;
    });
    preferSmallCSRDimensionBuild(f,spec);
-   if(count==0)throw std::runtime_error("forced CSR stream expected at least one matching join, found 0");
+   if(required && count==0)throw std::runtime_error("forced CSR stream expected at least one matching join, found 0");
 }

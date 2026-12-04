@@ -6,7 +6,7 @@ static mlir::TupleType csrArraysType(subop::ExternalCSRIndexType state) {
 }
 static mlir::TupleType csrListType(subop::ExternalCSRIndexType state) {
    auto* ctx=state.getContext();
-   return mlir::TupleType::get(ctx,{mlir::IndexType::get(ctx),mlir::IndexType::get(ctx),csrArraysType(state)});
+   return mlir::TupleType::get(ctx,{mlir::IndexType::get(ctx),mlir::IndexType::get(ctx),csrArraysType(state),util::RefType::get(mlir::IntegerType::get(ctx,32))});
 }
 class GetExternalCSRLowering : public SubOpConversionPattern<subop::GetExternalOp> {
  public:
@@ -28,12 +28,14 @@ class LookupCSRLowering : public SubOpTupleStreamConsumerConversionPattern<subop
    auto loc=op.getLoc(); auto* ctx=getContext();
    auto state=mlir::cast<subop::ExternalCSRIndexType>(op.getState().getType());
    auto idx=rewriter.getIndexType(); auto arrayType=arrow::ArrayType::get(ctx);
-   auto descType=mlir::TupleType::get(ctx,{rewriter.getI64Type(),util::RefType::get(mlir::IntegerType::get(ctx,32)),util::RefType::get(arrayType)});
+   auto descType=mlir::TupleType::get(ctx,{rewriter.getI64Type(),util::RefType::get(mlir::IntegerType::get(ctx,32)),util::RefType::get(arrayType),util::RefType::get(mlir::IntegerType::get(ctx,32))});
    auto desc=rewriter.create<util::GenericMemrefCastOp>(loc,util::RefType::get(descType),adaptor.getState());
    auto maximum=rewriter.create<util::LoadElementOp>(loc,rewriter.getI64Type(),desc,0);
    auto offsets=rewriter.create<util::LoadElementOp>(loc,util::RefType::get(mlir::IntegerType::get(ctx,32)),desc,1);
    auto arraysPtr=rewriter.create<util::LoadElementOp>(loc,util::RefType::get(arrayType),desc,2);
-   auto key=mapping.resolve(op,mlir::cast<tuples::ColumnRefAttr>(op.getKeys()[0]));
+   auto rowIds=rewriter.create<util::LoadElementOp>(loc,util::RefType::get(mlir::IntegerType::get(ctx,32)),desc,3);
+   mlir::Value key=mapping.resolve(op,mlir::cast<tuples::ColumnRefAttr>(op.getKeys()[0]));
+   if(!key.getType().isInteger(64))key=rewriter.create<arith::ExtSIOp>(loc,rewriter.getI64Type(),key);
    auto zero=rewriter.create<arith::ConstantIntOp>(loc,0,64);
    auto valid=rewriter.create<arith::AndIOp>(loc,rewriter.create<arith::CmpIOp>(loc,arith::CmpIPredicate::sge,key,zero),rewriter.create<arith::CmpIOp>(loc,arith::CmpIPredicate::sle,key,maximum));
    auto bounds=rewriter.create<scf::IfOp>(loc,mlir::TypeRange{idx,idx},valid,true);
@@ -49,7 +51,7 @@ class LookupCSRLowering : public SubOpTupleStreamConsumerConversionPattern<subop
    llvm::SmallVector<mlir::Value> arrays;
    for(size_t i=0;i<state.getMembers().getMembers().size();++i) arrays.push_back(rewriter.create<util::LoadOp>(loc,arraysPtr,rewriter.create<arith::ConstantIndexOp>(loc,i)));
    auto packed=rewriter.create<util::PackOp>(loc,arrays);
-   mapping.define(op.getRef(),rewriter.create<util::PackOp>(loc,mlir::ValueRange{bounds.getResult(0),bounds.getResult(1),packed}));
+   mapping.define(op.getRef(),rewriter.create<util::PackOp>(loc,mlir::ValueRange{bounds.getResult(0),bounds.getResult(1),packed,rowIds}));
    rewriter.replaceTupleStream(op,mapping);
  }
 };
@@ -64,7 +66,14 @@ class ScanCSRLowering : public SubOpConversionPattern<subop::ScanListOp> {
    auto loop=rewriter.create<scf::ForOp>(loc,parts[0],parts[1],rewriter.create<arith::ConstantIndexOp>(loc,1));
    rewriter.atStartOf(loop.getBody(),[&](SubOpRewriter& b) {
       ColumnMapping mapping;
-      mapping.define(op.getElem(),b.create<util::PackOp>(loc,mlir::ValueRange{loop.getInductionVar(),parts[2]}));
+      auto row=b.create<scf::IfOp>(loc,mlir::TypeRange{b.getIndexType()},
+          b.create<util::IsRefValidOp>(loc,b.getI1Type(),parts[3]),true);
+      b.atStartOf(row.thenBlock(),[&](SubOpRewriter& c) {
+         auto id=c.create<util::LoadOp>(loc,parts[3],loop.getInductionVar());
+         c.create<scf::YieldOp>(loc,mlir::ValueRange{c.create<arith::IndexCastOp>(loc,c.getIndexType(),id)});
+      });
+      b.atStartOf(row.elseBlock(),[&](SubOpRewriter& c) {c.create<scf::YieldOp>(loc,mlir::ValueRange{loop.getInductionVar()});});
+      mapping.define(op.getElem(),b.create<util::PackOp>(loc,mlir::ValueRange{row.getResult(0),parts[2]}));
       b.replaceTupleStream(op,mapping);
    });
    return success();
@@ -96,7 +105,8 @@ static mlir::LogicalResult verifyCSRSubOps(mlir::ModuleOp module) {
       auto ref=list ? mlir::dyn_cast<subop::ExternalCSREntryRefType>(list.getT()) : subop::ExternalCSREntryRefType();
       if(op.getKeys().size()!=1 || !ref || ref.getIndex()!=state || state.getKeyMembers().getMembers().size()!=1) {fail(op,"CSR lookup requires one key and a matching CSR list reference");return;}
       auto key=mlir::dyn_cast<tuples::ColumnRefAttr>(op.getKeys()[0]);
-      if(!key || !key.getColumn().type.isInteger(64) || !op.getEqFn().empty() || !op.getInitFn().empty()) fail(op,"CSR lookup requires a non-null i64 key and no custom equality/initialization");
+      auto integer=key?mlir::dyn_cast<mlir::IntegerType>(key.getColumn().type):mlir::IntegerType{};
+      if(!integer || integer.isUnsigned() || integer.getWidth()>64 || !op.getEqFn().empty() || !op.getInitFn().empty()) fail(op,"CSR lookup requires a non-null signed integer key and no custom equality/initialization");
    });
    module.walk([&](subop::ScanListOp op) {
       auto list=mlir::dyn_cast<subop::ListType>(op.getList().getType());

@@ -1,3 +1,7 @@
+// Policy ceilings complement the immutable data-property memory bounds.
+// Units below are work estimates, not predicted milliseconds.
+static lingodb::utility::GlobalSetting<int64_t> denseMaxSlots("system.dense.max_slots_per_worker",65536);
+static lingodb::utility::GlobalSetting<int64_t> denseMaxBytes("system.dense.max_bytes_per_worker",524288);
 // Conservative storage bound; unsupported representations retain native Map.
 static std::optional<uint64_t> denseStorageBound(mlir::Type t) {
    if(auto n=mlir::dyn_cast<db::NullableType>(t)){auto b=denseStorageBound(n.getType());if(b)return *b+8;return {};}
@@ -11,7 +15,7 @@ static mlir::DenseI64ArrayAttr chooseDenseAggregation(relalg::AggregationOp op,r
    if(!properties||keys.getAttrs().empty())return {};
    uint64_t bytes=8;for(auto* c:keys.getAttrs()){auto x=denseStorageBound(c->type);if(!x)return {};bytes+=*x;}
    for(auto& a:aggs){auto x=denseStorageBound(a->getStateType());if(!x)return {};bytes+=*x;}
-   uint64_t capacity=1;llvm::SmallVector<int64_t> radices;
+   uint64_t capacity=1;double distinctBound=1;llvm::SmallVector<int64_t> radices;
    for(auto* c:keys.getAttrs()){
       if(!mlir::isa<mlir::IntegerType>(c->type))return {};
       mlir::DictionaryAttr domain;
@@ -22,11 +26,31 @@ static mlir::DenseI64ArrayAttr chooseDenseAggregation(relalg::AggregationOp op,r
       auto radix=uint64_t(get("max"))+1;
       if(!radix||capacity>uint64_t(INT64_MAX)/radix)return {};
       capacity*=radix;radices.push_back(radix);
+      auto ndv=domain.getAs<mlir::IntegerAttr>("exact_ndv");
+      distinctBound=std::min<double>(capacity,distinctBound*(ndv?ndv.getInt():radix));
    }
    auto budget=f->getAttrOfType<mlir::IntegerAttr>("dense_budget_worker").getInt();
    auto total=f->getAttrOfType<mlir::IntegerAttr>("dense_budget_query").getInt();
    auto workers=std::max<size_t>(1,lingodb::scheduler::getNumWorkers());
-   if(budget<=0||total<=0||capacity>uint64_t(budget)/bytes||capacity>uint64_t(total)/workers/bytes)return {};
+   auto input=op->getAttrOfType<mlir::FloatAttr>("aggregation_input_rows");
+   double rows=input?input.getValueAsDouble():-1;
+   bool known=std::isfinite(rows)&&rows>=0;
+   // Dense touches every slot on worker initialization, each combine, and final scan.
+   double denseWork=known?rows+2.0*workers*capacity:-1;
+   // Native sparse hash touches input/occupied groups; conservative upper bound
+   // for entries across workers is min(N, W*NDV). No shared insertion is implied.
+   double hashWork=known?8.0*rows+4.0*std::min(rows,workers*distinctBound):-1;
+   llvm::StringRef reason="cost";
+   bool accept=true;
+   if(budget<=0||total<=0||capacity>uint64_t(budget)/bytes||capacity>uint64_t(total)/workers/bytes){accept=false;reason="certificate_budget";}
+   else if(denseMaxSlots.getValue()<=0||denseMaxBytes.getValue()<=0||
+           capacity>uint64_t(denseMaxSlots.getValue())||capacity>uint64_t(denseMaxBytes.getValue())/bytes){accept=false;reason="worker_ceiling";}
+   else if(known && denseWork>hashWork){accept=false;reason="init_merge_cost";}
+   else if(!known && capacity>4096){accept=false;reason="unknown_input";}
+   llvm::errs()<<"AGG_STATE_CHOICE state="<<(accept?"local_dense":"native_sparse_hash")
+      <<" capacity="<<capacity<<" bytes_per_worker="<<capacity*bytes<<" workers="<<workers
+      <<" input_rows="<<rows<<" dense_work="<<denseWork<<" hash_work="<<hashWork<<" reason="<<reason<<"\n";
+   if(!accept)return {};
    op->setAttr("dense_capacity",mlir::IntegerAttr::get(mlir::IntegerType::get(op.getContext(),64),capacity));
    return mlir::DenseI64ArrayAttr::get(op.getContext(),radices);
 }

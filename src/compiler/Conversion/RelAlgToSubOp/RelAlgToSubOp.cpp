@@ -1,4 +1,6 @@
 #include "lingodb/scheduler/Scheduler.h"
+#include "lingodb/utility/Setting.h"
+#include <cmath>
 #include "lingodb/compiler/Conversion/RelAlgToSubOp/RelAlgToSubOpPass.h"
 
 #include "lingodb/compiler/Conversion/RelAlgToSubOp/OrderedAttributes.h"
@@ -1398,6 +1400,9 @@ class InnerJoinNLLowering : public OpConversionPattern<relalg::InnerJoinOp> {
       return success();
    }
 };
+class DistAggrFunc;
+static mlir::LogicalResult lowerCSRGroupJoin(mlir::Operation*,mlir::Value,mlir::Value,
+       std::vector<std::shared_ptr<DistAggrFunc>>,mlir::ConversionPatternRewriter&);
 class SemiJoinLowering : public OpConversionPattern<relalg::SemiJoinOp> {
    const RequiredColumnsMap& requiredColumns;
    KeyedAccessBindings& keyedBindings;
@@ -1407,6 +1412,7 @@ class SemiJoinLowering : public OpConversionPattern<relalg::SemiJoinOp> {
       : OpConversionPattern<relalg::SemiJoinOp>(typeConverter, context), requiredColumns(requiredColumns), keyedBindings(keyed) {}
 
    LogicalResult matchAndRewrite(relalg::SemiJoinOp semiJoinOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
+      if(semiJoinOp->hasAttr("csr_manifest"))return lowerCSRGroupJoin(semiJoinOp.getOperation(),adaptor.getLeft(),adaptor.getRight(),{},rewriter);
       auto loc = semiJoinOp->getLoc();
       if(semiJoinOp->hasAttr("keyed_access")){
          auto stream=translateKeyedJoin(semiJoinOp,adaptor.getLeft(),adaptor.getRight(),
@@ -2829,7 +2835,7 @@ class GroupJoinLowering : public OpConversionPattern<relalg::GroupJoinOp> {
       if (analyzedAggregation.distAggrFuncs.size() != 1) return failure();
       if (!analyzedAggregation.distAggrFuncs[0].first.getAttrs().empty()) return failure();
       std::vector<std::shared_ptr<DistAggrFunc>> distAggrFuncs = analyzedAggregation.distAggrFuncs[0].second;
-      if (groupJoinOp->hasAttr("csr_manifest")) return lowerCSRGroupJoin(groupJoinOp, adaptor.getLeft(), adaptor.getRight(), distAggrFuncs, rewriter);
+      if (groupJoinOp->hasAttr("csr_manifest")) return lowerCSRGroupJoin(groupJoinOp.getOperation(), adaptor.getLeft(), adaptor.getRight(), distAggrFuncs, rewriter);
 
       auto* context = rewriter.getContext();
       auto& colManager = context->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
@@ -3149,6 +3155,17 @@ class QueryReturnOpLowering : public OpConversionPattern<relalg::QueryReturnOp> 
 
 void RelalgToSubOpLoweringPass::runOnOperation() {
    auto module = getOperation();
+   // Preserve relational input estimates before child operations are converted.
+   module.walk([&](relalg::AggregationOp aggregate) {
+      mlir::Value input=aggregate.getRel();mlir::FloatAttr rows;
+      for(unsigned depth=0;depth<32 && input.getDefiningOp();++depth) {
+         auto* op=input.getDefiningOp();
+         if((rows=op->getAttrOfType<mlir::FloatAttr>("rows")))break;
+         if(!mlir::isa<relalg::TmpOp,relalg::RenamingOp,relalg::MapOp>(op)||op->getNumOperands()!=1)break;
+         input=op->getOperand(0);
+      }
+      if(rows)aggregate->setAttr("aggregation_input_rows",rows);
+   });
    getContext().getLoadedDialect<util::UtilDialect>()->getFunctionHelper().setParentModule(module);
 
    llvm::DenseMap<Operator, relalg::ColumnSet> requiredColumns;

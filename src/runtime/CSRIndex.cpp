@@ -21,6 +21,7 @@ template<class T> T unwrap(arrow::Result<T> r) { if (!r.ok()) throw std::runtime
 struct CSRIndex::Impl {
    CSRIndexView view{};
    std::vector<int32_t> offsets;
+   std::vector<int32_t> rowIds;
    std::shared_ptr<arrow::RecordBatch> batch;
    std::vector<ArrayView> arrayViews;
    std::vector<std::vector<const void*>> buffers;
@@ -31,6 +32,7 @@ struct CSRIndex::Impl {
 static_assert(offsetof(CSRIndexView, maxKey) == 0);
 static_assert(offsetof(CSRIndexView, offsets) == 8);
 static_assert(offsetof(CSRIndexView, arrays) == 16);
+static_assert(offsetof(CSRIndexView, rowIds) == 24);
 CSRIndex::CSRIndex(const std::string& description, Session& session) : impl(std::make_unique<Impl>()) {
    auto prop = lingodb::utility::deserializeFromHexString<ExternalDatasourceProperty>(description);
    require(prop.indexType == "csr" && prop.filterDescriptions.empty(), "expected unfiltered CSR descriptor");
@@ -65,18 +67,38 @@ CSRIndex::CSRIndex(const std::string& description, Session& session) : impl(std:
    require(maxKey >= 0 && maxKey <= std::numeric_limits<int32_t>::max()-2, "key domain too large for v1");
    require(rows == spec.at("rows").get<int64_t>() && rows <= std::numeric_limits<int32_t>::max(), "row count mismatch or i32 overflow");
    auto key = impl->batch->GetColumnByName(spec.at("key").get<std::string>());
-   require(key && key->type_id() == arrow::Type::INT64 && key->null_count() == 0, "v1 requires non-null i64 inner key");
+   require(key && key->null_count() == 0, "CSR key must be non-null");
+   auto keyAt = [&](int64_t i) -> int64_t {
+      switch(key->type_id()) {
+         case arrow::Type::INT8: return std::static_pointer_cast<arrow::Int8Array>(key)->Value(i);
+         case arrow::Type::INT16: return std::static_pointer_cast<arrow::Int16Array>(key)->Value(i);
+         case arrow::Type::INT32: return std::static_pointer_cast<arrow::Int32Array>(key)->Value(i);
+         case arrow::Type::INT64: return std::static_pointer_cast<arrow::Int64Array>(key)->Value(i);
+         default: throw std::runtime_error("CSR requires a signed integer key");
+      }
+   };
    std::ifstream offsetsFile(spec.at("offsets").get<std::string>(), std::ios::binary|std::ios::ate);
    require(bool(offsetsFile), "cannot open offsets");
    require(offsetsFile.tellg() == static_cast<std::streamoff>((maxKey+2)*sizeof(int32_t)), "offset file size mismatch");
    impl->offsets.resize(maxKey+2); offsetsFile.seekg(0);
    offsetsFile.read(reinterpret_cast<char*>(impl->offsets.data()), impl->offsets.size()*sizeof(int32_t));
    require(bool(offsetsFile) && impl->offsets.front() == 0 && impl->offsets.back() == rows, "invalid CSR endpoints");
-   auto keys = std::static_pointer_cast<arrow::Int64Array>(key);
+   if(spec.contains("row_ids")) {
+      require(spec.value("row_id_type",std::string("i32"))=="i32","unsupported row-id type");
+      std::ifstream ids(spec.at("row_ids").get<std::string>(),std::ios::binary|std::ios::ate);
+      require(bool(ids) && ids.tellg()==static_cast<std::streamoff>(rows*sizeof(int32_t)),"row-id file size mismatch");
+      impl->rowIds.resize(rows);ids.seekg(0);ids.read(reinterpret_cast<char*>(impl->rowIds.data()),rows*sizeof(int32_t));
+      require(bool(ids),"cannot read row IDs");
+      std::vector<uint8_t> seen(rows,0);
+      for(auto row:impl->rowIds) {
+         require(row>=0 && row<rows,"row ID out of bounds");
+         require(!seen[row],"duplicate row ID");seen[row]=1;
+      }
+   }
    for (int64_t k=0;k<=maxKey;++k) {
       const auto begin=impl->offsets[k], end=impl->offsets[k+1];
       require(begin >= 0 && begin <= end && end <= rows, "invalid CSR range");
-      for (auto i=begin;i<end;++i) require(keys->Value(i)==k, "CSR range does not match payload key");
+      for (auto i=begin;i<end;++i) require(keyAt(impl->rowIds.empty()?i:impl->rowIds[i])==k, "CSR range does not match payload key");
    }
    const auto n=prop.mapping.size();
    impl->arrayViews.resize(n); impl->buffers.resize(n); impl->arrays.resize(n); impl->validBits.resize(n);
@@ -89,7 +111,7 @@ CSRIndex::CSRIndex(const std::string& description, Session& session) : impl(std:
       impl->arrayViews[i]={arr->length(),arr->null_count(),arr->offset(),static_cast<int64_t>(impl->buffers[i].size()),0,impl->buffers[i].data(),nullptr};
       impl->arrays[i]=&impl->arrayViews[i];
    }
-   impl->view={maxKey,impl->offsets.data(),impl->arrays.data()};
+   impl->view={maxKey,impl->offsets.data(),impl->arrays.data(),impl->rowIds.empty()?nullptr:impl->rowIds.data()};
 }
 CSRIndex::~CSRIndex() = default;
 CSRIndexView* CSRIndex::view() { return &impl->view; }

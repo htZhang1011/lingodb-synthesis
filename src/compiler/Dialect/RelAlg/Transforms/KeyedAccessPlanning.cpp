@@ -202,8 +202,9 @@ class KeyedAccessPlanning : public mlir::PassWrapper<KeyedAccessPlanning,mlir::O
       if(!mlir::isa<relalg::SortOp,relalg::TopKOp>(op))return;
       auto early=mlir::cast<Operator>(op).getUsedColumns();
       auto late=usedAbove(op->getResult(0));late.remove(early);
-      // Cheap already available scalars need not be replaced by a wider identity.
-      relalg::ColumnSet wide;for(auto* c:late)if(mlir::isa<db::StringType>(c->type))wide.insert(c);
+      // Lowering defers only columns backed by an available, certified provider.
+      // Scalar residuals can share the same post-sort lookup as strings.
+      auto wide=late;
       if(!wide.empty()){
          op->setAttr("keyed_late_columns",wide.asRefArrayAttr(&getContext()));
          op->setAttr("keyed_input_columns",available(op->getOperand(0)).asRefArrayAttr(&getContext()));

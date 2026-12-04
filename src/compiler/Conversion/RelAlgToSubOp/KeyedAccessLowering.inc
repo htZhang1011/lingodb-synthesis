@@ -8,6 +8,37 @@ struct KeyedAccessBindings {
    std::map<const tuples::Column*,std::shared_ptr<KeyedReadBinding>> columns;
    std::map<std::pair<mlir::Operation*,int64_t>,std::shared_ptr<KeyedReadBinding>> builds;
 };
+static void forwardKeyedAliases(mlir::ArrayAttr aliases,KeyedAccessBindings& bindings,mlir::OpBuilder& b) {
+   auto& cm=b.getContext()->getLoadedDialect<tuples::TupleStreamDialect>()->getColumnManager();
+   std::map<const tuples::Column*,tuples::ColumnDefAttr> renamed;
+   for(auto attr:aliases) {
+      auto dest=mlir::cast<tuples::ColumnDefAttr>(attr);
+      auto from=mlir::dyn_cast_or_null<mlir::ArrayAttr>(dest.getFromExisting());
+      if(!from||from.size()!=1)continue;
+      auto source=mlir::cast<tuples::ColumnRefAttr>(from[0]);
+      if(source.getColumn().type==dest.getColumn().type)renamed[&source.getColumn()]=dest;
+   }
+   std::map<std::shared_ptr<KeyedReadBinding>,std::shared_ptr<KeyedReadBinding>> copies;
+   auto before=bindings.columns;
+   for(auto [column,binding]:before) {
+      bool changes=renamed.contains(column);
+      for(auto key:binding->probeKeys)changes|=renamed.contains(&mlir::cast<tuples::ColumnRefAttr>(key).getColumn());
+      if(!changes)continue;
+      auto& copy=copies[binding];
+      if(!copy) {
+         copy=std::make_shared<KeyedReadBinding>(*binding);
+         llvm::SmallVector<mlir::Attribute> keys;
+         for(auto attr:binding->probeKeys) {
+            auto key=mlir::cast<tuples::ColumnRefAttr>(attr);auto it=renamed.find(&key.getColumn());
+            keys.push_back(it==renamed.end()?key:cm.createRef(&it->second.getColumn()));
+         }
+         copy->probeKeys=b.getArrayAttr(keys);
+         for(auto& pair:copy->columns)if(auto it=renamed.find(&pair.second.getColumn());it!=renamed.end())pair.second=cm.createDef(&it->second.getColumn());
+      }
+      auto it=renamed.find(column);
+      bindings.columns[it==renamed.end()?column:&it->second.getColumn()]=copy;
+   }
+}
 static mlir::Value emitKeyedRead(mlir::Value stream,mlir::Value state,mlir::ArrayAttr keys,
       const DefMappingCollector& columns,mlir::ConversionPatternRewriter& b,mlir::Location loc) {
    auto* ctx=b.getContext();mlir::Type refType;
@@ -87,9 +118,11 @@ static std::vector<DeferredKeyedRead> planDeferredKeyedReads(mlir::Operation* op
       auto it=bindings.columns.find(&col.getColumn());if(it==bindings.columns.end())continue;
       auto binding=it->second;
       if(!relalg::ColumnSet::fromArrayAttr(binding->probeKeys).isSubsetOf(available))continue;
-      auto at=std::find_if(result.begin(),result.end(),[&](auto& r){return r.source==binding;});
+      auto at=std::find_if(result.begin(),result.end(),[&](auto& r){return r.source->state==binding->state && r.source->probeKeys==binding->probeKeys;});
       if(at==result.end()){result.push_back({binding,{}});at=std::prev(result.end());}
-      for(auto pair:binding->columns)if(&pair.second.getColumn()==&col.getColumn())at->columns.push_back(pair);
+      bool found=false;
+      for(auto pair:binding->columns)if(&pair.second.getColumn()==&col.getColumn()){at->columns.push_back(pair);found=true;}
+      if(!found)continue;
       materialized.remove(relalg::ColumnSet::from(col));
       materialized.insert(relalg::ColumnSet::fromArrayAttr(binding->probeKeys));
    }

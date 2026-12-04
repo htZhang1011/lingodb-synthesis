@@ -316,15 +316,6 @@ class MapLowering : public OpConversionPattern<relalg::MapOp> {
       return success();
    }
 };
-class RenamingLowering : public OpConversionPattern<relalg::RenamingOp> {
-   public:
-   using OpConversionPattern<relalg::RenamingOp>::OpConversionPattern;
-
-   LogicalResult matchAndRewrite(relalg::RenamingOp renamingOp, OpAdaptor adaptor, ConversionPatternRewriter& rewriter) const override {
-      rewriter.replaceOpWithNewOp<subop::RenamingOp>(renamingOp, tuples::TupleStreamType::get(rewriter.getContext()), adaptor.getRel(), renamingOp.getColumns());
-      return success();
-   }
-};
 class ProjectionAllLowering : public OpConversionPattern<relalg::ProjectionOp> {
    public:
    using OpConversionPattern<relalg::ProjectionOp>::OpConversionPattern;
@@ -1143,6 +1134,20 @@ static mlir::Value translateHJ(mlir::Value left, mlir::Value right, mlir::ArrayA
    return nestedMapOp.getRes();
 }
 #include "KeyedAccessLowering.inc"
+class RenamingLowering : public OpConversionPattern<relalg::RenamingOp> {
+   KeyedAccessBindings& keyedBindings;
+ public:
+   RenamingLowering(TypeConverter& converter,MLIRContext* context,KeyedAccessBindings& bindings)
+      : OpConversionPattern<relalg::RenamingOp>(converter,context),keyedBindings(bindings) {}
+   LogicalResult matchAndRewrite(relalg::RenamingOp op,OpAdaptor adaptor,ConversionPatternRewriter& rewriter) const override {
+      // Renaming changes lineage names, never the identity of the provider.
+      // Forward both payload aliases and lookup-key aliases as one binding.
+      forwardKeyedAliases(op.getColumns(),keyedBindings,rewriter);
+      rewriter.replaceOpWithNewOp<subop::RenamingOp>(op,tuples::TupleStreamType::get(getContext()),adaptor.getRel(),op.getColumns());
+      return success();
+   }
+};
+
 
 static mlir::Value translateINLJ(mlir::Value left, mlir::Value right, mlir::ArrayAttr nullsEqual, mlir::ArrayAttr hashLeft, mlir::ArrayAttr hashRight, relalg::ColumnSet columns, mlir::ConversionPatternRewriter& rewriter, mlir::Operation* op, std::function<mlir::Value(mlir::Value, mlir::ConversionPatternRewriter& rewriter)> fn) {
    auto& memberManager = rewriter.getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
@@ -3210,7 +3215,7 @@ void RelalgToSubOpLoweringPass::runOnOperation() {
    patterns.insert<MapLowering>(typeConverter, ctxt);
    patterns.insert<SortLowering>(typeConverter, ctxt, requiredColumns, keyedBindings);
    patterns.insert<MaterializeLowering>(typeConverter, ctxt);
-   patterns.insert<RenamingLowering>(typeConverter, ctxt);
+   patterns.insert<RenamingLowering>(typeConverter, ctxt, keyedBindings);
    patterns.insert<ProjectionAllLowering>(typeConverter, ctxt);
    patterns.insert<ProjectionDistinctLowering>(typeConverter, ctxt);
    patterns.insert<TmpLowering>(typeConverter, ctxt, requiredColumns, referenceBindings);

@@ -82,7 +82,9 @@ class SplitGenericScan : public mlir::RewritePattern {
       }
       if (auto dense = mlir::dyn_cast<subop::DenseMapType>(scanOp.getState().getType())) {
          refType = subop::DenseMapEntryRefType::get(getContext(), dense);
-         scanOp->setAttr("sequential", rewriter.getUnitAttr());
+         auto* create=scanOp.getState().getDefiningOp();
+         if(!create||!create->hasAttr("dense_shared_initial_values"))
+            scanOp->setAttr("sequential", rewriter.getUnitAttr());
       }
       if (auto hashMapType = mlir::dyn_cast_or_null<subop::HashMapType>(scanOp.getState().getType())) {
          refType = subop::HashMapEntryRefType::get(rewriter.getContext(), hashMapType);

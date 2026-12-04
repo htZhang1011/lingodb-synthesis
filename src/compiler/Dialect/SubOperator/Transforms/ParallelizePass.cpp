@@ -229,6 +229,7 @@ class ParallelizePass : public mlir::PassWrapper<ParallelizePass, mlir::Operatio
                                  canBeParallel = false;
                               }
                            } else if (auto lookupOrInsert = mlir::dyn_cast_or_null<subop::LookupOrInsertOp>(problematicOp.op.getOperation())) {
+                              if(lookupOrInsert->hasAttr("dense_shared"))continue; // selected shared state is preinitialized; never privatize
                               auto ext = extStates[lookupOrInsert.getState()];
                               if (ext.getDefiningOp()) {
                                  toThreadLocals[ext].requiresCombine = true;
@@ -237,6 +238,10 @@ class ParallelizePass : public mlir::PassWrapper<ParallelizePass, mlir::Operatio
                                  canBeParallel = false;
                               }
                            } else if (auto reduceOp = mlir::dyn_cast_or_null<subop::ReduceOp>(problematicOp.op.getOperation())) {
+                              if(reduceOp->hasAttr("dense_shared")){
+                                 if(reduceOp.getMembers().size()!=1){canBeParallel=false;continue;}
+                                 markAsAtomic.insert(reduceOp);continue;
+                              }
                               auto stateAccessing = problematicOp.stateAccessing;
                               if (auto lookupOp = mlir::dyn_cast_or_null<subop::LookupOp>(stateAccessing.getOperation())) {
                                  auto ext = extStates[lookupOp.getState()];

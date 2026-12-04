@@ -21,7 +21,27 @@ class CreateDenseMapLowering : public SubOpConversionPattern<subop::GenericCreat
    auto n=b.create<arith::ConstantIndexOp>(loc,denseCapacity(t));auto size=b.create<util::SizeOfOp>(loc,b.getIndexType(),entry);
    auto bytes=b.create<arith::MulIOp>(loc,n,size);auto ptr=rt::SimpleState::create(b,loc)({bytes})[0];
    auto loop=b.create<scf::ForOp>(loc,b.create<arith::ConstantIndexOp>(loc,0),n,b.create<arith::ConstantIndexOp>(loc,1));
-   b.atStartOf(loop.getBody(),[&](SubOpRewriter& b){auto slot=denseSlot(b,loc,ptr,loop.getInductionVar(),entry);b.create<util::StoreOp>(loc,b.create<arith::ConstantIntOp>(loc,0,8),denseField(b,loc,slot,entry,0),mlir::Value());});
+   auto sharedInitial=op->getAttrOfType<mlir::ArrayAttr>("dense_shared_initial_values");
+   b.atStartOf(loop.getBody(),[&](SubOpRewriter& b){
+      auto slot=denseSlot(b,loc,ptr,loop.getInductionVar(),entry);
+      b.create<util::StoreOp>(loc,b.create<arith::ConstantIntOp>(loc,0,8),denseField(b,loc,slot,entry,0),mlir::Value());
+      if(sharedInitial){
+         // Complete initialization happens in its own execution step BEFORE the
+         // parallel scan. Key payload is immutable; only values/occupancy mutate.
+         EntryStorageHelper kh(op,t.getKeyMembers(),false,typeConverter),vh(op,t.getValueMembers(),false,typeConverter);
+         llvm::SmallVector<mlir::Value> keys(t.getRadices().size());auto index=loop.getInductionVar();
+         for(int i=int(keys.size())-1;i>=0;--i){
+            auto radix=b.create<arith::ConstantIndexOp>(loc,t.getRadices().asArrayRef()[i]);
+            auto k=b.create<arith::RemUIOp>(loc,index,radix);
+            keys[i]=b.create<arith::IndexCastOp>(loc,op.getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager().getType(t.getKeyMembers().getMembers()[i]),k);
+            index=b.create<arith::DivUIOp>(loc,index,radix);
+         }
+         kh.storeOrderedValues(denseField(b,loc,slot,entry,1),keys,b,loc);
+         llvm::SmallVector<mlir::Value> initial;
+         for(auto a:sharedInitial)initial.push_back(b.create<arith::ConstantOp>(loc,mlir::cast<mlir::TypedAttr>(a)));
+         vh.storeOrderedValues(denseField(b,loc,slot,entry,2),initial,b,loc);
+      }
+   });
    b.replaceOp(op,ptr);return success();
  }
 };
@@ -33,6 +53,14 @@ class LookupDenseMapLowering : public SubOpTupleStreamConsumerConversionPattern<
    auto keys=mapping.resolve(op,op.getKeys());mlir::Value index=b.create<arith::ConstantIndexOp>(loc,0);
    for(auto [k,r]:llvm::zip(keys,t.getRadices().asArrayRef())){auto wide=b.create<arith::IndexCastOp>(loc,b.getIndexType(),k);index=b.create<arith::AddIOp>(loc,b.create<arith::MulIOp>(loc,index,b.create<arith::ConstantIndexOp>(loc,r)),wide);}
    auto slot=denseSlot(b,loc,adaptor.getState(),index,entry),seen=denseField(b,loc,slot,entry,0),values=denseField(b,loc,slot,entry,2);
+   if(op->hasAttr("dense_shared")){
+      // Atomic occupancy avoids a C++/LLVM data race even when both writers
+      // would store 1. Values were initialized before any worker was launched.
+      auto memref=b.create<util::ToMemrefOp>(loc,mlir::MemRefType::get({},b.getI8Type()),seen);
+      b.create<memref::AtomicRMWOp>(loc,arith::AtomicRMWKind::ori,b.create<arith::ConstantIntOp>(loc,1,8),memref,mlir::ValueRange{});
+      mapping.define(op.getRef(),b.create<util::GenericMemrefCastOp>(loc,util::RefType::get(b.getI8Type()),values));
+      b.replaceTupleStream(op,mapping);return;
+   }
    auto empty=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::eq,b.create<util::LoadOp>(loc,seen),b.create<arith::ConstantIntOp>(loc,0,8));
    auto init=b.create<scf::IfOp>(loc,empty,false);
    b.atStartOf(init.thenBlock(),[&](SubOpRewriter& b){
@@ -48,6 +76,36 @@ class ScanDenseMapLowering : public SubOpConversionPattern<subop::ScanRefsOp> {
  public:using SubOpConversionPattern<subop::ScanRefsOp>::SubOpConversionPattern;
  LogicalResult matchAndRewrite(subop::ScanRefsOp op,OpAdaptor adaptor,SubOpRewriter& b) const override {
    auto t=mlir::dyn_cast<subop::DenseMapType>(op.getState().getType());if(!t)return failure();auto loc=op.getLoc();auto entry=denseEntry(t,typeConverter);
+   if(op->hasAttr("parallel")){
+      // Reuse bounded contiguous interval scheduling; downstream lowering stays
+      // inside the callback, and ParallelizePass has checked every consumer.
+      auto module=op->getParentOfType<mlir::ModuleOp>();auto ptr=util::RefType::get(b.getI8Type());
+      auto plain=util::BufferType::get(getContext(),b.getI8Type());mlir::func::FuncOp fn;static size_t ids=0;
+      b.atStartOf(module.getBody(),[&](SubOpRewriter& c){
+         fn=c.create<mlir::func::FuncOp>(loc,"dense_scan_func"+std::to_string(ids++),
+            mlir::FunctionType::get(getContext(),mlir::TypeRange{plain,c.getI64Type(),c.getI64Type(),ptr},{}));
+      });
+      auto* body=fn.addEntryBlock();
+      b.atStartOf(body,[&](SubOpRewriter& c){
+         auto guard=c.loadStepRequirements(body->getArgument(3),typeConverter);
+         auto raw=c.create<util::BufferGetRef>(loc,ptr,body->getArgument(0));
+         auto lo=c.create<arith::IndexCastOp>(loc,c.getIndexType(),body->getArgument(1));
+         auto hi=c.create<arith::IndexCastOp>(loc,c.getIndexType(),body->getArgument(2));
+         auto loop=c.create<scf::ForOp>(loc,lo,hi,c.create<arith::ConstantIndexOp>(loc,1));
+         c.atStartOf(loop.getBody(),[&](SubOpRewriter& d){
+            auto slot=denseSlot(d,loc,raw,loop.getInductionVar(),entry);
+            auto present=d.create<arith::CmpIOp>(loc,arith::CmpIPredicate::ne,d.create<util::LoadOp>(loc,denseField(d,loc,slot,entry,0)),d.create<arith::ConstantIntOp>(loc,0,8));
+            auto yes=d.create<scf::IfOp>(loc,present,false);
+            d.atStartOf(yes.thenBlock(),[&](SubOpRewriter& e){ColumnMapping columns;columns.define(op.getRef(),slot);e.replaceTupleStream(op,columns);});
+         });c.create<mlir::func::ReturnOp>(loc);
+      });
+      auto width=b.create<util::SizeOfOp>(loc,b.getIndexType(),entry);
+      auto bytes=b.create<arith::MulIOp>(loc,width,b.create<arith::ConstantIndexOp>(loc,denseCapacity(t)));
+      auto buffer=b.create<util::BufferCreateOp>(loc,plain,adaptor.getState(),bytes);
+      auto function=b.create<mlir::func::ConstantOp>(loc,fn.getFunctionType(),mlir::SymbolRefAttr::get(b.getStringAttr(fn.getSymName())));
+      rt::Buffer::iterateOrdered(b,loc)({buffer,width,function,b.storeStepRequirements()});
+      return success();
+   }
    auto loop=b.create<scf::ForOp>(loc,b.create<arith::ConstantIndexOp>(loc,0),b.create<arith::ConstantIndexOp>(loc,denseCapacity(t)),b.create<arith::ConstantIndexOp>(loc,1));
    b.atStartOf(loop.getBody(),[&](SubOpRewriter& b){auto slot=denseSlot(b,loc,adaptor.getState(),loop.getInductionVar(),entry);auto present=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::ne,b.create<util::LoadOp>(loc,denseField(b,loc,slot,entry,0)),b.create<arith::ConstantIntOp>(loc,0,8));auto ifOp=b.create<scf::IfOp>(loc,present,false);b.atStartOf(ifOp.thenBlock(),[&](SubOpRewriter& b){ColumnMapping mapping;mapping.define(op.getRef(),slot);b.replaceTupleStream(op,mapping);});});return success();
  }
@@ -97,6 +155,20 @@ static mlir::LogicalResult verifyDenseSubOps(mlir::ModuleOp module){
    bool valid=true;
    module.walk([&](subop::GenericCreateOp op){if(auto t=mlir::dyn_cast<subop::DenseMapType>(op.getType())){
       if(size_t(t.getRadices().size())!=t.getKeyMembers().getMembers().size()||t.getRadices().empty()||!denseCapacity(t)){op.emitError("invalid DenseMap key/radix/capacity");valid=false;}
+      if(auto initial=op->getAttrOfType<mlir::ArrayAttr>("dense_shared_initial_values")){
+         auto& mm=module.getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
+         bool legal=initial.size()==1&&t.getValueMembers().getMembers().size()==1;
+         if(legal){
+            auto type=mm.getType(t.getValueMembers().getMembers()[0]);auto value=mlir::dyn_cast<mlir::IntegerAttr>(initial[0]);
+            legal=(type.isInteger(32)||type.isInteger(64))&&value&&value.getType()==type;
+         }
+         if(!legal){op.emitError("shared DenseMap requires one initialized i32/i64 state");valid=false;}
+      }
+   }});
+   module.walk([&](subop::ReduceOp op){if(op->hasAttr("dense_shared")){
+      auto plan=op->getAttrOfType<mlir::DictionaryAttr>("aggregation_plan");
+      bool legal=plan&&plan.getAs<mlir::StringAttr>("ownership").getValue()=="shared"&&op->hasAttr("atomic")&&op.getMembers().size()==1;
+      if(!legal){op.emitError("shared DenseMap reduce must honor atomic ownership plan");valid=false;}
    }});
    return mlir::success(valid);
 }

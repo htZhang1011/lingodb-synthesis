@@ -16,6 +16,7 @@ add_mlir_dialect_library(MLIRSubOperator
         Transforms/PullGatherUpPass.cpp
         Transforms/NormalizeSubOpPass.cpp
         Transforms/ParallelizePass.cpp
+        Transforms/OrderedOutputPass.cpp
         Transforms/SpecializeParallelPass.cpp
         Transforms/SplitIntoExecutionSteps.cpp
         Transforms/InlineNestedMapPass.cpp

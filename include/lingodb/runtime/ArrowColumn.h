@@ -32,6 +32,7 @@ class ArrowColumnBuilder {
    void addList(bool isValid);
    void addBinary(bool isValid, runtime::VarLen32);
    void merge(ArrowColumnBuilder* other);
+   void mergeOrdered(ArrowColumnBuilder* other);
    ArrowColumn* finish();
    ~ArrowColumnBuilder();
 };

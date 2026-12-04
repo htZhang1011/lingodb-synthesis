@@ -2,6 +2,7 @@
 using namespace lingodb::compiler::dialect;
 
 void subop::registerSubOpTransformations() {
+   ::mlir::registerPass([](){return subop::createOrderedOutputPass();});
    ::mlir::registerPass([]() -> std::unique_ptr<::mlir::Pass> {
       return subop::createEnforceOrderPass();
    });

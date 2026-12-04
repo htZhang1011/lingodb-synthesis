@@ -56,7 +56,7 @@ static mlir::Value emitKeyedAccess(mlir::Value stream,mlir::Value state,mlir::Ar
    auto lookup=b.create<subop::LookupOp>(loc,tuples::TupleStreamType::get(ctx),stream,state,keys,listDef);
    // The existing Lookup carrier is retained for SubOp dependency/fusion interfaces.
    // ResolveMatched is a guaranteed singleton, not a new membership test.
-   if(kind==KeyedAccessKind::ResolveMatched)lookup->setAttr("keyed_resolve_matched",b.getUnitAttr());
+   if(kind==KeyedAccessKind::ResolveMatched && (!std::getenv("LINGODB_MATCHED_REF_RESOLUTION") || std::string_view(std::getenv("LINGODB_MATCHED_REF_RESOLUTION"))!="0"))lookup->setAttr("keyed_resolve_matched",b.getUnitAttr());
    auto nested=b.create<subop::NestedMapOp>(loc,tuples::TupleStreamType::get(ctx),lookup,b.getArrayAttr(listRef));
    nested->setAttr("keyed_read",b.getUnitAttr());
    auto* body=new mlir::Block;auto tuple=body->addArgument(tuples::TupleType::get(ctx),loc);

@@ -194,3 +194,13 @@ void ArrowColumnBuilder::merge(ArrowColumnBuilder* other) {
       additionalArrays.insert(additionalArrays.end(), other->additionalArrays.begin(), other->additionalArrays.end());
    }
 }
+
+void lingodb::runtime::ArrowColumnBuilder::mergeOrdered(ArrowColumnBuilder* other) {
+   // Preserve each builder's earlier chunks before its pending final chunk.
+   auto own=builder->Finish().ValueOrDie();
+   if(own->length())additionalArrays.push_back(cast(own,type));
+   additionalArrays.insert(additionalArrays.end(),other->additionalArrays.begin(),other->additionalArrays.end());
+   auto tail=other->builder->Finish().ValueOrDie();
+   if(tail->length())additionalArrays.push_back(cast(tail,type));
+   numValues=0;other->numValues=0;other->additionalArrays.clear();
+}

@@ -24,6 +24,7 @@ struct Buffer {
    Buffer(size_t numElements, uint8_t* ptr) : numElements(numElements), ptr(ptr) {}
 
    static Buffer createZeroed(size_t bytes);
+   static void iterateOrdered(Buffer, size_t typeSize, void (*forEachChunk)(Buffer, size_t, size_t, void*), void* contextPtr);
    static void iterate(bool parallel, Buffer, size_t typeSize, void (*forEachChunk)(Buffer, size_t, size_t, void*), void* contextPtr);
 };
 struct BufferIterator {

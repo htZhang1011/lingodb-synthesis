@@ -133,6 +133,7 @@ class SubOpLoweringStep : public LoweringStep {
       optSubOpPm.addPass(subop::createInlineNestedMapPass());
       optSubOpPm.addPass(subop::createFinalizePass());
       optSubOpPm.addPass(subop::createSplitIntoExecutionStepsPass());
+      optSubOpPm.addPass(subop::createOrderedOutputPass());
       if (!moduleOp->hasAttr("subop.sequential")) {
          optSubOpPm.addNestedPass<mlir::func::FuncOp>(subop::createParallelizePass());
          optSubOpPm.addPass(subop::createSpecializeParallelPass());

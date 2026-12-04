@@ -142,3 +142,15 @@ lingodb::runtime::GrowingBufferAllocator* lingodb::runtime::GrowingBufferAllocat
 lingodb::runtime::ThreadLocal* lingodb::runtime::GrowingBuffer::createThreadLocal(size_t sizeOfType) {
    return ThreadLocal::create([](uint8_t* arg) -> uint8_t* { return (uint8_t*) GrowingBuffer::create(GrowingBufferAllocator::getDefaultAllocator(), (size_t) arg, 1024); }, (uint8_t*) sizeOfType);
 }
+
+lingodb::runtime::GrowingBuffer* lingodb::runtime::GrowingBuffer::mergeOrdered(lingodb::runtime::ThreadLocal* threadLocal) {
+   // FlexibleBuffer::merge prepends. Reverse worker traversal yields ascending
+   // input intervals, independent of the order in which workers finish.
+   auto values=threadLocal->getThreadLocalValues<GrowingBuffer>();
+   GrowingBuffer* first=nullptr;
+   for(size_t i=values.size();i>0;--i) {
+      auto* current=values[i-1];if(!current)continue;
+      if(!first)first=current;else first->values.merge(current->values);
+   }
+   return first;
+}

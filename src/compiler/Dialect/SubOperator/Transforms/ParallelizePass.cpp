@@ -436,6 +436,7 @@ class ParallelizePass : public mlir::PassWrapper<ParallelizePass, mlir::Operatio
             }
 
             auto loc = createOp->getLoc();
+            bool orderedOutput=createOp->hasAttr("ordered_output");
             createOp->erase();
 
             std::vector<mlir::Operation*> mergedUsers;
@@ -465,6 +466,7 @@ class ParallelizePass : public mlir::PassWrapper<ParallelizePass, mlir::Operatio
                mergeStep.getSubOps().push_back(block);
                builder.setInsertionPointToStart(block);
                auto mergeOp = builder.create<subop::MergeOp>(loc, mergedType, threadLocalVal);
+               if(orderedOutput)mergeOp->setAttr("ordered_output",builder.getUnitAttr());
                if (toThreadLocal.second.combineRegion) {
                   mlir::IRMapping mapping;
                   toThreadLocal.second.combineRegion->cloneInto(&mergeOp.getCombineFn(), mapping);

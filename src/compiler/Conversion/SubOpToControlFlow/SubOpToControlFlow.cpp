@@ -1238,7 +1238,8 @@ class MergeThreadLocalResultTable : public SubOpConversionPattern<subop::MergeOp
             auto rightBuilders = rewriter.create<util::UnPackOp>(loc, rightLoaded);
             llvm::SmallVector<mlir::Value> results;
             for (size_t i = 0; i < leftBuilders.getNumResults(); i++) {
-               rt::ArrowColumnBuilder::merge(rewriter, loc)({leftBuilders.getResults()[i], rightBuilders.getResults()[i]});
+               if(mergeOp->hasAttr("ordered_output"))rt::ArrowColumnBuilder::mergeOrdered(rewriter, loc)({leftBuilders.getResults()[i], rightBuilders.getResults()[i]});
+               else rt::ArrowColumnBuilder::merge(rewriter, loc)({leftBuilders.getResults()[i], rightBuilders.getResults()[i]});
                results.push_back(leftBuilders.getResults()[i]);
             }
             auto packed = rewriter.create<util::PackOp>(loc, results);
@@ -1696,7 +1697,7 @@ class MergeThreadLocalBuffer : public SubOpConversionPattern<subop::MergeOp> {
 
    LogicalResult matchAndRewrite(subop::MergeOp mergeOp, OpAdaptor adaptor, SubOpRewriter& rewriter) const override {
       if (!mlir::isa<subop::BufferType>(mergeOp.getType())) return mlir::failure();
-      mlir::Value merged = rt::GrowingBuffer::merge(rewriter, mergeOp->getLoc())(adaptor.getThreadLocal())[0];
+      mlir::Value merged = mergeOp->hasAttr("ordered_output") ? rt::GrowingBuffer::mergeOrdered(rewriter,mergeOp.getLoc())(adaptor.getThreadLocal())[0] : rt::GrowingBuffer::merge(rewriter, mergeOp->getLoc())(adaptor.getThreadLocal())[0];
       rewriter.replaceOp(mergeOp, merged);
       return mlir::success();
    }
@@ -1979,6 +1980,37 @@ class ScanRefsSortedViewLowering : public SubOpConversionPattern<subop::ScanRefs
       ColumnMapping mapping;
       auto elementType = util::RefType::get(getContext(), EntryStorageHelper(scanOp, sortedViewType.getMembers(), sortedViewType.hasLock(), typeConverter).getStorageType());
       auto loc = scanOp->getLoc();
+      if(scanOp->hasAttr("ordered_output") && scanOp->hasAttr("parallel")) {
+         auto bufferType=mlir::cast<util::BufferType>(adaptor.getState().getType());
+         auto width=rewriter.create<util::SizeOfOp>(loc,rewriter.getIndexType(),bufferType.getT());
+         auto module=scanOp->getParentOfType<mlir::ModuleOp>();
+         auto plain=util::BufferType::get(getContext(),rewriter.getI8Type());
+         auto ptr=util::RefType::get(rewriter.getI8Type());
+         mlir::func::FuncOp fn;static size_t ids=0;
+         rewriter.atStartOf(module.getBody(),[&](SubOpRewriter& b){
+            fn=b.create<mlir::func::FuncOp>(loc,"ordered_output_func"+std::to_string(ids++),
+               mlir::FunctionType::get(getContext(),mlir::TypeRange{plain,b.getI64Type(),b.getI64Type(),ptr},{}));
+         });
+         auto* body=new mlir::Block;fn.getBody().push_back(body);
+         auto raw=body->addArgument(plain,loc),lo=body->addArgument(rewriter.getI64Type(),loc),
+              hi=body->addArgument(rewriter.getI64Type(),loc),context=body->addArgument(ptr,loc);
+         rewriter.atStartOf(body,[&](SubOpRewriter& b){
+            auto guard=b.loadStepRequirements(context,typeConverter);
+            auto buffer=b.create<util::BufferCastOp>(loc,bufferType,raw);
+            auto begin=b.create<arith::IndexCastOp>(loc,b.getIndexType(),lo);
+            auto end=b.create<arith::IndexCastOp>(loc,b.getIndexType(),hi);
+            auto loop=b.create<scf::ForOp>(loc,begin,end,b.create<arith::ConstantIndexOp>(loc,1));
+            b.atStartOf(loop.getBody(),[&](SubOpRewriter& c){
+               ColumnMapping columns;
+               columns.define(scanOp.getRef(),c.create<util::BufferGetElementRef>(loc,elementType,buffer,loop.getInductionVar()));
+               c.replaceTupleStream(scanOp,columns);
+            });
+            b.create<mlir::func::ReturnOp>(loc);
+         });
+         auto function=rewriter.create<mlir::func::ConstantOp>(loc,fn.getFunctionType(),mlir::SymbolRefAttr::get(rewriter.getStringAttr(fn.getSymName())));
+         rt::Buffer::iterateOrdered(rewriter,loc)({adaptor.getState(),width,function,rewriter.storeStepRequirements()});
+         return success();
+      }
       auto start = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 0);
       auto end = rewriter.create<util::BufferGetLen>(loc, rewriter.getIndexType(), adaptor.getState());
       auto c1 = rewriter.create<mlir::arith::ConstantIndexOp>(loc, 1);

@@ -29,6 +29,7 @@ class GrowingBuffer {
    BufferIterator* createIterator();
    runtime::FlexibleBuffer& getValues() { return values; }
    static GrowingBuffer* merge(ThreadLocal* threadLocal);
+   static GrowingBuffer* mergeOrdered(ThreadLocal* threadLocal);
 };
 
 } // end namespace lingodb::runtime

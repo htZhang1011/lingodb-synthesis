@@ -297,3 +297,60 @@ void lingodb::runtime::Buffer::iterate(bool parallel, lingodb::runtime::Buffer b
       forEachChunk(buffer, 0, buffer.numElements / typeSize, contextPtr);
    }
 }
+
+namespace {
+class OrderedBufferTask : public lingodb::scheduler::TaskWithImplicitContext {
+   lingodb::runtime::Buffer buffer;
+   size_t rows,workers;
+   void (*callback)(lingodb::runtime::Buffer,size_t,size_t,void*);
+   void* context;
+   std::atomic<uint64_t> claimed{0};
+ public:
+   std::atomic<uint64_t> completed{0};
+   OrderedBufferTask(lingodb::runtime::Buffer b,size_t width,void (*cb)(lingodb::runtime::Buffer,size_t,size_t,void*),void* ctx)
+      :buffer(b),rows(b.numElements/width),workers(std::min(rows,lingodb::scheduler::getNumWorkers())),callback(cb),context(ctx){}
+   bool canRunOn(size_t worker) const override {return worker<workers && !(claimed.load(std::memory_order_acquire)&(uint64_t(1)<<worker));}
+   bool allocateWork() override {
+      auto worker=lingodb::scheduler::currentWorkerId();if(worker>=workers)return false;
+      auto bit=uint64_t(1)<<worker,previous=claimed.fetch_or(bit);
+      if(previous&bit)return false;
+      auto mask=workers==64?~uint64_t(0):(uint64_t(1)<<workers)-1;
+      if((previous|bit)==mask)workExhausted.store(true);
+      return true;
+   }
+   void performWork() override {
+      auto worker=lingodb::scheduler::currentWorkerId();
+      callback(buffer,rows*worker/workers,rows*(worker+1)/workers,context);
+      completed.fetch_or(uint64_t(1)<<worker,std::memory_order_release);
+   }
+};
+}
+void lingodb::runtime::Buffer::iterateOrdered(Buffer buffer,size_t width,
+      void (*callback)(Buffer,size_t,size_t,void*),void* context) {
+   const size_t rows=buffer.numElements/width,workers=lingodb::scheduler::getNumWorkers();
+   const char* setting=std::getenv("LINGODB_ORDERED_OUTPUT_MIN_ROWS");
+   const size_t minimum=setting?std::strtoull(setting,nullptr,10):1024;
+   const char* verify=std::getenv("LINGODB_VERIFY_ORDERED_OUTPUT");
+   uint64_t mask=0;
+   if(rows>=minimum && workers>1 && workers<=64 && rows) {
+      // Keep diagnostics outside timed hot calls. Task completion is a barrier.
+      auto task=std::make_unique<OrderedBufferTask>(buffer,width,callback,context);
+      // The task is owned/destroyed by awaitChildTask, so capture actual execution
+      // through a stack wrapper only in verification mode.
+      if(verify&&std::string_view(verify)=="1") {
+         struct Context {void (*cb)(Buffer,size_t,size_t,void*);void* ptr;std::atomic<uint64_t> mask{0};} checked{callback,context};
+         auto wrapper=+[](Buffer b,size_t lo,size_t hi,void* raw) {
+            auto* c=static_cast<Context*>(raw);
+            if(hi>lo)c->mask.fetch_or(uint64_t(1)<<lingodb::scheduler::currentWorkerId(),std::memory_order_relaxed);
+            c->cb(b,lo,hi,c->ptr);
+         };
+         lingodb::scheduler::awaitChildTask(std::make_unique<OrderedBufferTask>(buffer,width,wrapper,&checked));
+         mask=checked.mask.load();
+      } else lingodb::scheduler::awaitChildTask(std::move(task));
+   } else {
+      callback(buffer,0,rows,context);
+      if(rows&&lingodb::scheduler::currentWorkerId()<64)mask=uint64_t(1)<<lingodb::scheduler::currentWorkerId();
+   }
+   if(verify&&std::string_view(verify)=="1")
+      std::cerr<<"ORDERED_OUTPUT_VERIFY rows="<<rows<<" worker_mask="<<mask<<"\n";
+}

@@ -63,9 +63,46 @@ class ScanCSRLowering : public SubOpConversionPattern<subop::ScanListOp> {
    if(!list || !mlir::isa<subop::ExternalCSREntryRefType>(list.getT())) return failure();
    auto loc=op.getLoc(); llvm::SmallVector<mlir::Value> parts;
    rewriter.createOrFold<util::UnPackOp>(parts,loc,adaptor.getList());
+   // Optional look-ahead for variable-width CSR payload. It preserves the
+   // row-ID/contiguous access template and only emits non-semantic prefetches.
+   unsigned prefetchRows=0;
+   if(const char* value=std::getenv("LINGODB_CSR_PREFETCH_ROWS"))
+      if(llvm::StringRef(value).getAsInteger(10,prefetchRows) || prefetchRows>256)
+         return op.emitError("LINGODB_CSR_PREFETCH_ROWS must be 0..256");
+   auto entry=mlir::cast<subop::ExternalCSREntryRefType>(list.getT());
+   auto members=entry.getMembers().getMembers();
+   auto& memberManager=getContext()->getLoadedDialect<subop::SubOperatorDialect>()->getMemberManager();
+   llvm::SmallVector<size_t> stringColumns;
+   if(prefetchRows) for(size_t i=0;i<members.size();++i)
+      if(mlir::isa<db::StringType>(memberManager.getType(members[i]))) stringColumns.push_back(i);
+   if(!stringColumns.empty()) llvm::errs()<<"CSR_STRING_PREFETCH rows="<<prefetchRows<<" columns="<<stringColumns.size()<<"\n";
    auto loop=rewriter.create<scf::ForOp>(loc,parts[0],parts[1],rewriter.create<arith::ConstantIndexOp>(loc,1));
    rewriter.atStartOf(loop.getBody(),[&](SubOpRewriter& b) {
       ColumnMapping mapping;
+      if(!stringColumns.empty()) {
+         auto future=b.create<arith::AddIOp>(loc,loop.getInductionVar(),b.create<arith::ConstantIndexOp>(loc,prefetchRows));
+         auto inRange=b.create<arith::CmpIOp>(loc,arith::CmpIPredicate::ult,future,parts[1]);
+         auto guard=b.create<scf::IfOp>(loc,inRange,false);
+         b.atStartOf(guard.thenBlock(),[&](SubOpRewriter& c) {
+            auto futureRow=c.create<scf::IfOp>(loc,mlir::TypeRange{c.getIndexType()},
+                c.create<util::IsRefValidOp>(loc,c.getI1Type(),parts[3]),true);
+            c.atStartOf(futureRow.thenBlock(),[&](SubOpRewriter& d) {
+               auto id=d.create<util::LoadOp>(loc,parts[3],future);
+               d.create<scf::YieldOp>(loc,mlir::ValueRange{d.create<arith::IndexCastOp>(loc,d.getIndexType(),id)});
+            });
+            c.atStartOf(futureRow.elseBlock(),[&](SubOpRewriter& d) {d.create<scf::YieldOp>(loc,mlir::ValueRange{future});});
+            llvm::SmallVector<mlir::Value> arrays;c.createOrFold<util::UnPackOp>(arrays,loc,parts[2]);
+            for(auto column:stringColumns) {
+               auto str=c.create<arrow::LoadVariableSizeBinaryOp>(loc,arrays[column],futureRow.getResult(0));
+               auto nonempty=c.create<arith::CmpIOp>(loc,arith::CmpIPredicate::ne,str.getLength(),c.create<arith::ConstantIntOp>(loc,0,32));
+               auto hasData=c.create<scf::IfOp>(loc,nonempty,false);
+               c.atStartOf(hasData.thenBlock(),[&](SubOpRewriter& d) {
+                  auto raw=d.create<UnrealizedConversionCastOp>(loc,LLVM::LLVMPointerType::get(getContext()),mlir::ValueRange{str.getPtr()}).getResult(0);
+                  d.create<LLVM::Prefetch>(loc,raw,0,3,1);
+               });
+            }
+         });
+      }
       auto row=b.create<scf::IfOp>(loc,mlir::TypeRange{b.getIndexType()},
           b.create<util::IsRefValidOp>(loc,b.getI1Type(),parts[3]),true);
       b.atStartOf(row.thenBlock(),[&](SubOpRewriter& c) {

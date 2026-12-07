@@ -4,6 +4,7 @@
 #include "lingodb/utility/Tracer.h"
 
 #include <cstring>
+#include <cstdlib>
 #include <queue>
 
 namespace {
@@ -338,7 +339,16 @@ void calcSplitSeperator(size_t inputSize, size_t workerNum, size_t& splitCnt, si
 
 namespace lingodb::runtime {
 bool canParallelSort(const size_t valueSize) {
-   return valueSize > minSplitSize;
+   // Four scheduler barriers and the separator/merge machinery must be
+   // amortized by useful work, not merely by one 512-row local sort split.
+   // This is a runtime cardinality decision; no query or key-type assumption.
+   const size_t workers = lingodb::scheduler::getNumWorkers();
+   const char* legacy = std::getenv("LINGODB_SORT_LEGACY_GRAIN");
+   if (legacy && std::strcmp(legacy, "1") == 0) return valueSize > minSplitSize;
+   constexpr size_t minRowsPerWorker = 1024;
+   constexpr size_t minParallelRows = 4096;
+   return workers > 1 && valueSize >= minParallelRows &&
+          valueSize / workers >= minRowsPerWorker;
 }
 lingodb::runtime::Buffer parallelSort(lingodb::runtime::FlexibleBuffer& values, bool (*compareFn)(uint8_t*, uint8_t*)) {
    utility::Tracer::Trace trace1(sortAllocEvent);

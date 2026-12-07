@@ -1,4 +1,5 @@
 #include "lingodb/runtime/GrowingBuffer.h"
+#include "lingodb/runtime/QueryPhaseProfile.h"
 #include "lingodb/runtime/Sorting.h"
 #include "lingodb/runtime/helpers.h"
 #include "lingodb/utility/Tracer.h"
@@ -52,10 +53,12 @@ size_t lingodb::runtime::GrowingBuffer::getTypeSize() const {
    return values.getTypeSize();
 }
 lingodb::runtime::Buffer lingodb::runtime::GrowingBuffer::sort(bool (*compareFn)(uint8_t*, uint8_t*)) {
+   querySortStarted();
    utility::Tracer::Trace trace(sortEvent);
    if (canParallelSort(values.getLen())) {
       lingodb::runtime::Buffer result = parallelSort(values, compareFn);
       trace.stop();
+      querySortCompleted();
       return result;
    }
    auto* executionContext = runtime::getCurrentExecutionContext();
@@ -74,6 +77,7 @@ lingodb::runtime::Buffer lingodb::runtime::GrowingBuffer::sort(bool (*compareFn)
       memcpy(ptr, toSort[i], typeSize);
    }
 
+   querySortCompleted();
    return Buffer{typeSize * len, sorted};
 }
 lingodb::runtime::Buffer lingodb::runtime::GrowingBuffer::asContinuous() {

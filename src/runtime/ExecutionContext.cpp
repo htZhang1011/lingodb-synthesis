@@ -1,10 +1,41 @@
 #include "lingodb/runtime/ExecutionContext.h"
+#include "lingodb/runtime/QueryPhaseProfile.h"
 #include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+bool phaseProfileEnabled() {
+   static const bool enabled = [] { auto* v = std::getenv("LINGODB_QUERY_PHASE_PROFILE"); return v && std::strcmp(v, "1") == 0; }();
+   return enabled;
+}
+using ProfileClock = std::chrono::steady_clock;
+thread_local ProfileClock::time_point sortStart, sortEnd;
+thread_local bool hasSortEnd = false;
+}
+void lingodb::runtime::querySortStarted() {
+   if (phaseProfileEnabled()) { hasSortEnd = false; sortStart = ProfileClock::now(); }
+}
+void lingodb::runtime::querySortCompleted() {
+   if (phaseProfileEnabled()) { sortEnd = ProfileClock::now(); hasSortEnd = true; }
+}
+void lingodb::runtime::queryOutputCompleted() {
+   if (!phaseProfileEnabled() || !hasSortEnd) return;
+   auto end = ProfileClock::now();
+   auto sortNs = std::chrono::duration_cast<std::chrono::nanoseconds>(sortEnd - sortStart).count();
+   auto postNs = std::chrono::duration_cast<std::chrono::nanoseconds>(end - sortEnd).count();
+   std::fprintf(stderr, "QUERY_PHASE sort_ns=%lld post_sort_ns=%lld\n", (long long) sortNs, (long long) postNs);
+   hasSortEnd = false;
+}
+void lingodb::runtime::resetQueryPhaseProfile() { hasSortEnd = false; }
 
 void lingodb::runtime::ExecutionContext::setResult(uint32_t id, uint8_t* ptr) {
    auto* context = getCurrentExecutionContext();
    assert(context);
    context->results[id] = ptr;
+   queryOutputCompleted();
 }
 void lingodb::runtime::ExecutionContext::clearResult(uint32_t id) {
    auto* context = getCurrentExecutionContext();
@@ -17,6 +48,7 @@ void lingodb::runtime::ExecutionContext::setTupleCount(uint32_t id, int64_t tupl
 }
 
 void lingodb::runtime::ExecutionContext::resetForReplay() {
+   resetQueryPhaseProfile();
    results.clear();tupleCounts.clear();
    for (auto& states : perWorkerStates) {
       for(auto& s:states)s.freeFn(s.ptr);

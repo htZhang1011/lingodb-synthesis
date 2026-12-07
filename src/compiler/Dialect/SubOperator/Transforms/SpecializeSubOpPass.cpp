@@ -19,6 +19,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include <cstdlib>
 namespace {
 using namespace lingodb::compiler::dialect;
 
@@ -221,6 +222,7 @@ class MultiMapAsHashIndexedView : public mlir::RewritePattern {
       return mlir::success();
    }
 };
+#include "PrebuiltAtomicHash.inc"
 class MapAsHashMap : public mlir::RewritePattern {
    const subop::ColumnUsageAnalysis& analysis;
 
@@ -255,7 +257,8 @@ class MapAsHashMap : public mlir::RewritePattern {
          return typeConverter.convertType(type);
       });
       transformer.updateValue(createOp.getRes(), hashMapType);
-      rewriter.replaceOpWithNewOp<subop::GenericCreateOp>(op, hashMapType);
+      auto replacement = rewriter.replaceOpWithNewOp<subop::GenericCreateOp>(op, hashMapType);
+      preparePrebuiltAtomicHash(replacement, analysis, rewriter);
 
       return mlir::success();
    }

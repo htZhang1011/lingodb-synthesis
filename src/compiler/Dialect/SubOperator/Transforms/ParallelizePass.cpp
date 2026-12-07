@@ -239,6 +239,9 @@ class ParallelizePass : public mlir::PassWrapper<ParallelizePass, mlir::Operatio
                            } else if (auto reduceOp = mlir::dyn_cast_or_null<subop::ReduceOp>(problematicOp.op.getOperation())) {
                               auto stateAccessing = problematicOp.stateAccessing;
                               if (auto lookupOp = mlir::dyn_cast_or_null<subop::LookupOp>(stateAccessing.getOperation())) {
+                                 // The prebuild step has finished all structural writes;
+                                 // the only update is the native single-member atomic Reduce.
+                                 if (lookupOp->hasAttr("prebuilt_atomic_hash") && reduceOp->hasAttr("atomic") && reduceOp->hasAttr("prebuilt_atomic_hash")) continue;
                                  auto ext = extStates[lookupOp.getState()];
                                  if (ext.getDefiningOp() && mlir::isa<subop::SimpleStateType>(ext.getType()) && mlir::dyn_cast_or_null<subop::SimpleStateType>(ext.getType()).getMembers().getMembers().size() == reduceOp.getMembers().size() && !reduceOp.getCombine().empty()) {
                                     toThreadLocals[ext].requiresCombine = true;

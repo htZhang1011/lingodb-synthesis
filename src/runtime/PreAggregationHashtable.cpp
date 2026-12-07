@@ -1,3 +1,4 @@
+#include "lingodb/runtime/QueryPhaseProfile.h"
 #include "lingodb/runtime/PreAggregationHashtable.h"
 #include "lingodb/runtime/helpers.h"
 #include "lingodb/scheduler/Tasks.h"
@@ -74,6 +75,7 @@ lingodb::runtime::PreAggregationHashtableFragment::~PreAggregationHashtableFragm
    }
 }
 lingodb::runtime::PreAggregationHashtable* lingodb::runtime::PreAggregationHashtable::merge(lingodb::runtime::ThreadLocal* threadLocal, bool (*eq)(uint8_t*, uint8_t*), void (*combine)(uint8_t*, uint8_t*)) {
+   lingodb::runtime::QueryPhaseScope phase("hash_merge");
    utility::Tracer::Trace trace(mergeEvent);
    auto* context = runtime::getCurrentExecutionContext();
    constexpr size_t htShift = 6; //2^6=64

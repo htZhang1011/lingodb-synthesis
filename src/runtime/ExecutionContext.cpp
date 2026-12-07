@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 bool phaseProfileEnabled() {
@@ -14,7 +15,11 @@ bool phaseProfileEnabled() {
 using ProfileClock = std::chrono::steady_clock;
 thread_local ProfileClock::time_point sortStart, sortEnd;
 thread_local bool hasSortEnd = false;
+thread_local std::vector<std::pair<const char*, uint64_t>> phaseRecords;
+uint64_t profileNow() { return std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now().time_since_epoch()).count(); }
 }
+lingodb::runtime::QueryPhaseScope::QueryPhaseScope(const char* n) : name(n), begin(phaseProfileEnabled() ? profileNow() : 0) {}
+lingodb::runtime::QueryPhaseScope::~QueryPhaseScope() { if(begin) phaseRecords.emplace_back(name, profileNow()-begin); }
 void lingodb::runtime::querySortStarted() {
    if (phaseProfileEnabled()) { hasSortEnd = false; sortStart = ProfileClock::now(); }
 }
@@ -27,9 +32,11 @@ void lingodb::runtime::queryOutputCompleted() {
    auto sortNs = std::chrono::duration_cast<std::chrono::nanoseconds>(sortEnd - sortStart).count();
    auto postNs = std::chrono::duration_cast<std::chrono::nanoseconds>(end - sortEnd).count();
    std::fprintf(stderr, "QUERY_PHASE sort_ns=%lld post_sort_ns=%lld\n", (long long) sortNs, (long long) postNs);
+   for(auto [name, ns]:phaseRecords) std::fprintf(stderr,"QUERY_STAGE name=%s ns=%llu\n",name,(unsigned long long)ns);
+   phaseRecords.clear();
    hasSortEnd = false;
 }
-void lingodb::runtime::resetQueryPhaseProfile() { hasSortEnd = false; }
+void lingodb::runtime::resetQueryPhaseProfile() { hasSortEnd = false; phaseRecords.clear(); }
 
 void lingodb::runtime::ExecutionContext::setResult(uint32_t id, uint8_t* ptr) {
    auto* context = getCurrentExecutionContext();

@@ -1,3 +1,4 @@
+#include "lingodb/runtime/QueryPhaseProfile.h"
 #include "lingodb/runtime/Buffer.h"
 #include "lingodb/scheduler/Tasks.h"
 #include "lingodb/utility/Tracer.h"
@@ -284,6 +285,7 @@ size_t lingodb::runtime::FlexibleBuffer::getLen() const {
 }
 
 void lingodb::runtime::BufferIterator::iterate(lingodb::runtime::BufferIterator* iterator, bool parallel, void (*forEachChunk)(lingodb::runtime::Buffer, void*), void* contextPtr) {
+   lingodb::runtime::QueryPhaseScope phase("buffer_scan");
    utility::Tracer::Trace trace(chunkedBufferScan);
    iterator->iterateEfficient(parallel, forEachChunk, contextPtr);
 }

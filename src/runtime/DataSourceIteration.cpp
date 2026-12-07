@@ -1,3 +1,4 @@
+#include "lingodb/runtime/QueryPhaseProfile.h"
 #include "lingodb/runtime/ScanAudit.h"
 #include "lingodb/runtime/DataSourceIteration.h"
 //TODO remove
@@ -94,6 +95,7 @@ lingodb::runtime::DataSource* lingodb::runtime::DataSource::get(lingodb::runtime
 }
 
 void lingodb::runtime::DataSourceIteration::iterate(bool parallel, void (*forEachChunk)(lingodb::runtime::BatchView*, void*), void* context) {
+   lingodb::runtime::QueryPhaseScope phase(parallel ? "scan_parallel" : "scan_serial");
    utility::Tracer::Trace trace(tableScan);
    dataSource->iterate(parallel, members, [context, forEachChunk](lingodb::runtime::BatchView* recordBatchInfo) {
       forEachChunk(recordBatchInfo, context);

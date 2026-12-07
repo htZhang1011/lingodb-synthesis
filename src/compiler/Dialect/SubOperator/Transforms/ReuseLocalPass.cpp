@@ -1,6 +1,7 @@
 
 #include "lingodb/compiler/Dialect/DB/IR/DBOps.h"
 #include "lingodb/compiler/Dialect/SubOperator/SubOperatorOps.h"
+#include "lingodb/compiler/Dialect/SubOperator/SubOperatorDialect.h"
 #include "lingodb/compiler/Dialect/SubOperator/Transforms/Passes.h"
 #include "lingodb/compiler/Dialect/TupleStream/TupleStreamOps.h"
 #include "lingodb/compiler/helper.h"
@@ -357,6 +358,7 @@ class ReuseHashtable : public mlir::RewritePattern {
 };
 #include "ReferenceSnapshotForwarding.inc"
 #include "MaterializedStreamForwarding.inc"
+#include "SingletonMaterialization.inc"
 
 class ReuseLocalPass : public mlir::PassWrapper<ReuseLocalPass, mlir::OperationPass<mlir::ModuleOp>> {
    public:
@@ -378,6 +380,15 @@ class ReuseLocalPass : public mlir::PassWrapper<ReuseLocalPass, mlir::OperationP
          mlir::RewritePatternSet forwarding(&getContext());
          forwarding.insert<ForwardMaterializedStream, AvoidDeadMaterialization>(&getContext());
          if (lingodb::compiler::applyPatternsGreedily(getOperation().getRegion(), std::move(forwarding)).failed()) {
+            signalPassFailure();
+            return;
+         }
+      }
+      const char* scalar = std::getenv("LINGODB_SINGLETON_SCALAR");
+      if (!scalar || llvm::StringRef(scalar) != "0") {
+         mlir::RewritePatternSet scalarize(&getContext());
+         scalarize.insert<ScalarizeSingletonBuffer>(&getContext());
+         if (lingodb::compiler::applyPatternsGreedily(getOperation().getRegion(), std::move(scalarize)).failed()) {
             signalPassFailure();
             return;
          }

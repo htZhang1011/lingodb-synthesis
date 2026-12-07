@@ -7,6 +7,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -355,6 +356,7 @@ class ReuseHashtable : public mlir::RewritePattern {
    }
 };
 #include "ReferenceSnapshotForwarding.inc"
+#include "MaterializedStreamForwarding.inc"
 
 class ReuseLocalPass : public mlir::PassWrapper<ReuseLocalPass, mlir::OperationPass<mlir::ModuleOp>> {
    public:
@@ -366,6 +368,15 @@ class ReuseLocalPass : public mlir::PassWrapper<ReuseLocalPass, mlir::OperationP
       if (!fusion || llvm::StringRef(fusion) != "0") {
          mlir::RewritePatternSet forwarding(&getContext());
          forwarding.insert<ForwardReferenceSnapshot>(&getContext());
+         if (lingodb::compiler::applyPatternsGreedily(getOperation().getRegion(), std::move(forwarding)).failed()) {
+            signalPassFailure();
+            return;
+         }
+      }
+      const char* streamFusion = std::getenv("LINGODB_MATERIALIZATION_FORWARD");
+      if (!streamFusion || llvm::StringRef(streamFusion) != "0") {
+         mlir::RewritePatternSet forwarding(&getContext());
+         forwarding.insert<ForwardMaterializedStream, AvoidDeadMaterialization>(&getContext());
          if (lingodb::compiler::applyPatternsGreedily(getOperation().getRegion(), std::move(forwarding)).failed()) {
             signalPassFailure();
             return;

@@ -2,6 +2,7 @@
 #include "lingodb/runtime/Buffer.h"
 #include "lingodb/scheduler/Tasks.h"
 #include "lingodb/utility/Tracer.h"
+#include "lingodb/utility/OutputGrain.h"
 #include <iostream>
 #include <cstdlib>
 #include <mutex>
@@ -330,8 +331,7 @@ class OrderedBufferTask : public lingodb::scheduler::TaskWithImplicitContext {
 void lingodb::runtime::Buffer::iterateOrdered(Buffer buffer,size_t width,
       void (*callback)(Buffer,size_t,size_t,void*),void* context) {
    const size_t rows=buffer.numElements/width,workers=lingodb::scheduler::getNumWorkers();
-   const char* setting=std::getenv("LINGODB_ORDERED_OUTPUT_MIN_ROWS");
-   const size_t minimum=setting?std::strtoull(setting,nullptr,10):1024;
+   const size_t minimum=lingodb::utility::orderedOutputMinimumRows(workers);
    const char* verify=std::getenv("LINGODB_VERIFY_ORDERED_OUTPUT");
    uint64_t mask=0;
    if(rows>=minimum && workers>1 && workers<=64 && rows) {
